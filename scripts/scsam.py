@@ -42,6 +42,7 @@ sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "scripts"))
 
 VOX = 128 ** 3
 VARIANTS = dict(full=dict(use_prompt=True, use_fusion=True, use_gate=True, aug=True),
+                union=dict(use_prompt=True, use_fusion=True, use_gate=True, aug=True, base_union=True),
                 no_prompt=dict(use_prompt=False, use_fusion=True, use_gate=True, aug=True),
                 no_fusion=dict(use_prompt=True, use_fusion=False, use_gate=True, aug=True),
                 no_gate=dict(use_prompt=True, use_fusion=True, use_gate=False, aug=True),
@@ -61,6 +62,16 @@ RULE = dict(
     reported="val (all clicked + agent-SAM cases), offset click, SC-SAM vs SAM alone, gate AUROC for specialist "
              "Dice >= 0.5, ablation variants no_prompt / no_fusion / no_gate / no_aug",
     bootstrap=dict(n=5000, seed=0), test="refused (needs the guide's approval and a separate frozen plan)")
+RULE_V2 = dict(
+    attempt="SECOND attempt, written after v1 (variant 'full') failed R10/R10b (-0.089 on the 30 cases); "
+            "both attempts are reported",
+    change="variant 'union': the FusionHead residual is added to the union F_max = max(P_sam, P_spec) instead of "
+           "to the SAM logit, so epoch 0 = the confirmed rescue mask; everything else as v1 (same data, folds, "
+           "augmentation, hard oversampling, epochs); evaluated at 1 mm as union(S3z F_max) + the learned correction "
+           "(epoch 0 reproduces F_max exactly; checked with --ckpt start); best epoch chosen on val by the mean of "
+           "crop Dice with the real and with a displaced specialist map (specialist failure), start model as fallback",
+    R11="PRIMARY (v2): the same 30 train OOF patients: mean Dice(SC-SAM v2) - Dice(F_max), CI lower bound > 0",
+    R11b="the 108 QC-clicked train patients: SC-SAM v2 alone vs the agent (blob / F_max), CI lower bound > 0")
 
 
 # --------------------------------------------------------------------------------------------- cache
@@ -145,10 +156,11 @@ def build(a, init_ckpt, variant, dev):
         st = torch.load(init_ckpt, map_location="cpu", weights_only=False)
         sam.mask_decoder.load_state_dict(st["mask_decoder"]); box.load_state_dict(st["box"])
         if "head" in st:
-            m = SCSAM(sam, box); m.load_head_state(st["head"])
+            fl = st["head"].get("flags", {})
+            m = SCSAM(sam, box, base_union=fl.get("base_union", False)); m.load_head_state(st["head"])
             return m.to(dev)
     v = VARIANTS[variant]
-    m = SCSAM(sam, box, v["use_prompt"], v["use_fusion"], v["use_gate"])
+    m = SCSAM(sam, box, v["use_prompt"], v["use_fusion"], v["use_gate"], v.get("base_union", False))
     return m.to(dev)
 
 
@@ -217,11 +229,18 @@ def dice_np(a, b):
     return 1.0 if s == 0 else 2.0 * (a & b).sum() / s
 
 
+def degrade(spec):
+    """Deterministic 'specialist failed' version of a val crop: the map displaced by 16 voxels on every axis."""
+    import torch
+    return torch.roll(spec, shifts=(16, 16, 16), dims=(1, 2, 3))
+
+
 def validate(model, data, dev, amp, batch=4):
-    """Val crops 0 (tumour-centred), deterministic deep click -> crop-level Dice of SC-SAM, SAM alone, F_max."""
+    """Val crops 0 (tumour-centred), deterministic deep click -> crop-level Dice of SC-SAM, SAM alone, F_max,
+    with the real specialist map and with a displaced one (specialist failure); score = mean of the two SC Dice."""
     import torch
     model.eval()
-    res = {"sc": [], "sam": [], "fmax": [], "gate": []}
+    res = {"sc": [], "sam": [], "fmax": [], "gate": [], "sc_deg": [], "fmax_deg": []}
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=amp):
         for s in range(0, len(data), batch):
             ch = data[s:s + batch]
@@ -235,14 +254,20 @@ def validate(model, data, dev, amp, batch=4):
             sam_lg, _ = model(emb, co, spec)
             model.use_prompt, model.use_fusion = flags
             psam = torch.sigmoid(sam_lg[:, 0].float())
+            sdeg = degrade(spec)
+            lg_d, _ = model(emb, co, sdeg)
             for b in range(len(ch)):
+                res["sc_deg"].append(dice_np(lg_d[b, 0].float().cpu().numpy() > 0, gt[b].numpy()))
+                res["fmax_deg"].append(dice_np(torch.maximum(psam[b], sdeg[b]).cpu().numpy() > 0.5, gt[b].numpy()))
                 gb = gt[b].numpy()
                 res["sc"].append(dice_np(lg[b, 0].float().cpu().numpy() > 0, gb))
                 res["sam"].append(dice_np(psam[b].cpu().numpy() > 0.5, gb))
                 res["fmax"].append(dice_np(torch.maximum(psam[b], spec[b]).cpu().numpy() > 0.5, gb))
                 res["gate"].append(float(g[b]))
     model.train()
-    return {k: float(np.mean(v)) for k, v in res.items()}
+    m = {k: float(np.mean(v)) for k, v in res.items()}
+    m["score"] = (m["sc"] + m["sc_deg"]) / 2
+    return m
 
 
 def step_train(a, out):
@@ -254,6 +279,8 @@ def step_train(a, out):
     col = "split" if a.fold == "full" else f"s2b_f{a.fold}"
     run = out / f"{a.variant}_f{a.fold}"
     run.mkdir(parents=True, exist_ok=True)
+    if a.variant == "union" and not (out / "decision_rule_union.json").exists():
+        (out / "decision_rule_union.json").write_text(json.dumps(RULE_V2, indent=1))   # frozen before v2 training
     spec_dir = out / "spec"
     tr, va = items(a, "train", col), items(a, "val", col)
     if a.limit:
@@ -281,9 +308,9 @@ def step_train(a, out):
                         head=model.head_state()), path)
 
     m0 = validate(model, vdata, dev, amp)                          # epoch 0 = the start model (no-op heads)
-    best, log = m0["sc"], [dict(epoch=0, **m0)]
-    save(run / "best.pt")
-    print("epoch 0 (start = one-click SAM): " + " ".join(f"{k} {v:.4f}" for k, v in m0.items()), flush=True)
+    best, log = m0["score"], [dict(epoch=0, **m0)]
+    save(run / "best.pt"); save(run / "start.pt")
+    print("epoch 0 (start model): " + " ".join(f"{k} {v:.4f}" for k, v in m0.items()), flush=True)
     rng, step = random.Random(CFG["seed"]), 0
     model.train()
     for ep in range(1, a.epochs + 1):
@@ -318,8 +345,8 @@ def step_train(a, out):
         if ep % CFG["val_every"] == 0 or ep == a.epochs:
             m = validate(model, vdata, dev, amp)
             log.append(dict(epoch=ep, loss=float(np.mean(losses)), **m))
-            if m["sc"] > best:
-                best = m["sc"]; save(run / "best.pt")
+            if m["score"] > best:
+                best = m["score"]; save(run / "best.pt")
             line += " | val " + " ".join(f"{k} {v:.4f}" for k, v in m.items()) + f" | best {best:.4f}"
         print(line, flush=True)
     pd.DataFrame(log).to_csv(run / "log.csv", index=False)
@@ -349,9 +376,19 @@ def predict(model, img, p_seg, p, dev, amp):
         emb = model.sam.image_encoder(x).float()
         co = torch.tensor(np.asarray([pc], np.float32)[:, None], device=dev)
         spec = torch.from_numpy(np.ascontiguousarray(sc[None])).float().to(dev)
-        lg, g = model(emb, co, spec)
-        prob = torch.sigmoid(lg[0, 0].float()).cpu().numpy()
-    return M.paste_back(prob, origin, shape15, img.shape[1:]), float(g[0])
+        out = model.parts(emb, co, spec)
+        g = float(out["gate"][0])
+        if out["residual"] is None:
+            prob = torch.sigmoid(out["final"][0, 0].float()).cpu().numpy()
+            return M.paste_back(prob, origin, shape15, img.shape[1:]), g
+        psam = torch.sigmoid(out["sam"][0].float()).cpu().numpy()
+        res = out["residual"][0].float().cpu().numpy()
+    # union variant: the union itself at 1 mm exactly as S3z F_max (SAM pasted back, max with the 1 mm specialist
+    # map), plus the learned correction pasted back from the crop (0 outside the crop) -> epoch 0 == F_max
+    base = np.maximum(M.paste_back(psam, origin, shape15, img.shape[1:]), p_seg)
+    corr = M.paste_back(res, origin, shape15, img.shape[1:])
+    b = np.clip(base, 1e-3, 1 - 1e-3)
+    return 1 / (1 + np.exp(-(np.log(b) - np.log1p(-b) + corr))), g
 
 
 def step_eval(a, out):
@@ -375,14 +412,14 @@ def step_eval(a, out):
             paths[(split, cid)], cdirs[(split, cid)] = path, d
     runs = {}
     for k in sorted(set(fold_of.values())) + ["full"]:
-        ck = out / f"{a.variant}_f{k}" / "best.pt"
+        ck = out / f"{a.variant}_f{k}" / f"{a.ckpt}.pt"
         if not a.random_weights and not ck.exists():
             raise SystemExit(f"missing {ck}: train fold {k} first")
         runs[k] = build(a, str(ck), a.variant, dev).eval()
     pats = oc[["split", "cache_id"]].drop_duplicates().values.tolist()
     if a.limit:
         pats = [x for s in ("train_oof", "val") for x in [q for q in pats if q[0] == s][:a.limit]]
-    det = out / f"detail_{a.variant}.csv"
+    det = out / (f"detail_{a.variant}.csv" if a.ckpt == "best" else f"detail_{a.variant}_{a.ckpt}.csv")
     part = det.with_suffix(".partial.csv")
     rows = pd.read_csv(part).to_dict("records") if part.exists() else []
     done = {(r["split"], r["cache_id"]) for r in rows}
@@ -462,7 +499,16 @@ def step_analyse(a, out):
                               worse=int((dsel < -1e-9).sum()), passes=bool(boot(dsel)[0] > 0)))
     t = pd.DataFrame(rows)
     t.to_csv(out / f"summary_{a.variant}.csv", index=False)
-    verdict = dict(variant=a.variant, R10_primary=res["train_oof"]["R10"]["passes"],
+    st = out / f"detail_{a.variant}_start.csv"
+    if a.variant == "union" and st.exists():                     # parity: untrained v2 must reproduce F_max
+        s0 = pd.read_csv(st)
+        z0 = pd.read_csv(z / "choices_train_oof_deep.csv")[["cache_id", "FM_dice"]]
+        m0 = s0[(s0.split == "train_oof") & (s0.click == "deep")].merge(z0, on="cache_id")
+        diff = (m0.SC_dice - m0.FM_dice).abs()
+        res["parity_start_vs_Fmax"] = dict(n=len(m0), mean_abs=float(diff.mean()), max_abs=float(diff.max()))
+        print(f"PARITY start model vs F_max (train deep): mean |diff| {diff.mean():.5f}, max {diff.max():.4f}")
+    verdict = dict(variant=a.variant, rule_names="R11 / R11b (second attempt)" if a.variant == "union" else "R10 / R10b",
+                   R10_primary=res["train_oof"]["R10"]["passes"],
                    R10b=res["train_oof"]["R10b"]["passes"], rules=res)
     (out / f"rules_{a.variant}.json").write_text(json.dumps(verdict, indent=1, default=float))
     pd.set_option("display.width", 250)
@@ -485,6 +531,8 @@ def main():
     ap.add_argument("--fold", default="full")
     ap.add_argument("--variant", choices=sorted(VARIANTS), default="full")
     ap.add_argument("--epochs", type=int, default=CFG["epochs"])
+    ap.add_argument("--ckpt", choices=["best", "start"], default="best",
+                    help="eval: best.pt, or start.pt (the untrained start model = parity check)")
     ap.add_argument("--hard_from", default="", help="S3v-OOF outcomes.csv (hard-patient oversampling)")
     ap.add_argument("--s3v_out", default="")
     ap.add_argument("--s3z_out", default="")

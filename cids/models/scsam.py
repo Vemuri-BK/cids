@@ -13,6 +13,8 @@ Three learned parts (all start as an exact no-op, so training starts from plain 
   FusionHead  a residual 3D CNN at full crop resolution on [SAM logit, specialist logit, click heat, g]
               -> final logit = SAM logit + residual  (learns when and where to add the specialist's voxels;
               the hand-made rule F_max = max(P_sam, P_spec) is one function it can represent)
+  v2 (base_union=True): the FusionHead's residual is added to the union F_max itself, so the model starts as the
+              confirmed rescue mask (SAM u SegResNet) and only learns corrections to it
 """
 from __future__ import annotations
 
@@ -56,29 +58,41 @@ class SpecPrompt(nn.Module):
 
 
 class FusionHead(nn.Module):
-    def __init__(self, ch: int = 16):
+    def __init__(self, ch: int = 16, base_union: bool = False):
         super().__init__()
+        self.base_union = base_union
         self.net = nn.Sequential(
-            nn.Conv3d(4, ch, 3, padding=1), nn.GELU(),
+            nn.Conv3d(5 if base_union else 4, ch, 3, padding=1), nn.GELU(),
             nn.Conv3d(ch, ch, 3, padding=1), nn.GELU(),
             nn.Conv3d(ch, 1, 1))
         nn.init.zeros_(self.net[-1].weight); nn.init.zeros_(self.net[-1].bias)  # no-op at init
 
     def forward(self, sam_logit, spec, heat, g):
-        x = torch.stack([sam_logit / 10, spec_logit(spec) / 10, heat, g[:, None, None, None].expand_as(heat)], 1)
-        return sam_logit[:, None] + self.net(x)
+        ch = [sam_logit / 10, spec_logit(spec) / 10, heat, g[:, None, None, None].expand_as(heat)]
+        if self.base_union:                          # v2: start from the confirmed union F_max = max(P_sam, P_spec)
+            base = spec_logit(torch.maximum(torch.sigmoid(sam_logit), spec))
+            return base[:, None] + self.net(torch.stack(ch + [base / 10], 1))
+        return sam_logit[:, None] + self.net(torch.stack(ch, 1))
 
 
 class SCSAM(nn.Module):
     """Wraps a (LoRA) SAM-Med3D model whose image encoder is not called (embeddings are given)."""
 
-    def __init__(self, sam, box_mod=None, use_prompt: bool = True, use_fusion: bool = True, use_gate: bool = True):
+    def __init__(self, sam, box_mod=None, use_prompt: bool = True, use_fusion: bool = True, use_gate: bool = True,
+                 base_union: bool = False):
         super().__init__()
         self.sam, self.box_mod = sam, box_mod
-        self.prompt, self.fusion = SpecPrompt(), FusionHead()
+        self.prompt, self.fusion = SpecPrompt(), FusionHead(base_union=base_union)
         self.use_prompt, self.use_fusion, self.use_gate = use_prompt, use_fusion, use_gate
+        self.base_union = base_union
 
     def forward(self, emb, coords, spec):
+        out = self.parts(emb, coords, spec)
+        return out["final"], out["gate"]
+
+    def parts(self, emb, coords, spec):
+        """All intermediate maps: final logit (B,1,S,S,S), SAM logit (B,S,S,S), gate (B,), and for the union
+        variant the residual correction (B,S,S,S) that is added to the union's logit."""
         heat = click_heat(coords, spec.shape[-1])
         labels = torch.ones(coords.shape[0], coords.shape[1], dtype=torch.long, device=coords.device)
         dense, g = self.prompt(spec, heat)
@@ -88,14 +102,20 @@ class SCSAM(nn.Module):
         low = decode(self.sam, self.box_mod, emb, coords, labels, None, low_mask)
         sam_logit = upsample(low.float(), spec.shape[-1])[:, 0]
         if not self.use_fusion:
-            return sam_logit[:, None], g
-        return self.fusion(sam_logit, spec, heat, g), g
+            return dict(final=sam_logit[:, None], sam=sam_logit, gate=g, residual=None)
+        final = self.fusion(sam_logit, spec, heat, g)
+        res = None
+        if self.base_union:
+            res = final[:, 0] - spec_logit(torch.maximum(torch.sigmoid(sam_logit), spec))
+        return dict(final=final, sam=sam_logit, gate=g, residual=res)
 
     def head_state(self):
         return dict(prompt=self.prompt.state_dict(), fusion=self.fusion.state_dict(),
-                    flags=dict(use_prompt=self.use_prompt, use_fusion=self.use_fusion, use_gate=self.use_gate))
+                    flags=dict(use_prompt=self.use_prompt, use_fusion=self.use_fusion, use_gate=self.use_gate,
+                               base_union=self.base_union))
 
     def load_head_state(self, st):
         self.prompt.load_state_dict(st["prompt"]); self.fusion.load_state_dict(st["fusion"])
         for k, v in st.get("flags", {}).items():
-            setattr(self, k, v)
+            if k != "base_union":
+                setattr(self, k, v)

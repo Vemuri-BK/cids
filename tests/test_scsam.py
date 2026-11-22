@@ -47,6 +47,47 @@ def test_noop_at_init_and_gradients(sam):
     assert h[0, 60, 64, 70] == pytest.approx(1.0) and h[0, 0, 0, 0] < 1e-6
 
 
+def test_union_variant_starts_at_fmax(sam):
+    from cids.models.scsam import spec_logit
+    model = SCSAM(sam, base_union=True)
+    emb = torch.randn(2, 384, 8, 8, 8)
+    co = torch.tensor([[[60., 64., 70.]], [[30., 40., 50.]]])
+    spec = torch.zeros(2, 128, 128, 128); spec[0, 50:70, 55:75, 60:80] = 0.9
+    with torch.no_grad():
+        psam = torch.sigmoid(upsample(decode(sam, None, emb, co, torch.ones(2, 1, dtype=torch.long), None,
+                                             None).float())[:, 0])
+        out, _ = model(emb, co, spec)
+    ref = spec_logit(torch.maximum(psam, spec))
+    assert torch.allclose(out[:, 0], ref, atol=1e-4)                          # exact union at init
+    assert ((torch.sigmoid(out[:, 0]) > 0.5) == (torch.maximum(psam, spec) > 0.5)).all()
+    st = model.head_state()
+    m2 = SCSAM(sam, base_union=True); m2.load_head_state(st)
+    assert m2.fusion.net[0].in_channels == 5 and st["flags"]["base_union"]
+
+
+class _FixedEncoder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.e = torch.randn(1, 384, 8, 8, 8, generator=torch.Generator().manual_seed(1))
+
+    def forward(self, x):
+        return self.e
+
+
+def test_predict_union_exact_at_1mm(sam):
+    import copy
+    model = SCSAM(copy.deepcopy(sam), base_union=True)
+    model.sam.image_encoder = _FixedEncoder()
+    rng = np.random.default_rng(0)
+    img = rng.random((2, 60, 56, 44)).astype(np.float32)
+    p_seg = np.zeros((60, 56, 44), np.float32); p_seg[20:35, 20:35, 15:30] = 0.8
+    prob, g = S.predict(model, img, p_seg, (27, 27, 22), "cpu", False)
+    model.use_fusion = False                                   # SAM alone, pasted back to 1 mm
+    p_sam, _ = S.predict(model, img, p_seg, (27, 27, 22), "cpu", False)
+    ref = np.clip(np.maximum(p_sam, p_seg), 1e-3, 1 - 1e-3)   # = S3z F_max before thresholding
+    assert np.abs(ref - prob).max() < 1e-4 and 0 < g < 1
+
+
 def test_spec_crops_alignment():
     from cids.data.cache import crop_pad
     p1 = np.zeros((90, 96, 72), np.float32); p1[40:50, 40:50, 30:40] = 1.0
@@ -101,14 +142,20 @@ def test_cache_and_train_smoke(tmp_path):
     spec = np.load(tmp_path / "sc" / "spec" / "duke_001.npz")["spec"]
     assert spec.shape == (2, 128, 128, 128) and spec.max() > 150
     assert json.loads((tmp_path / "sc" / "decision_rule.json").read_text())["R10"].startswith("PRIMARY")
+    r = run(["--step", "train", "--fold", "0", "--epochs", "1", "--random_weights", "--variant", "union"])
+    assert r.returncode == 0, r.stderr[-3000:]
+    assert json.loads((tmp_path / "sc" / "decision_rule_union.json").read_text())["R11"].startswith("PRIMARY")
     r = run(["--step", "train", "--fold", "0", "--epochs", "1", "--random_weights"])
     assert r.returncode == 0, r.stderr[-3000:]
-    assert "epoch 0 (start = one-click SAM)" in r.stdout and "TRAIN DONE" in r.stdout
+    assert "epoch 0 (start model)" in r.stdout and "TRAIN DONE" in r.stdout
     assert "train 4 | val 2" in r.stdout                           # fold 0: 2 of 6 train patients held out
+    assert (tmp_path / "sc" / "full_f0" / "start.pt").exists() and (tmp_path / "sc" / "union_f0" / "start.pt").exists()
     st = torch.load(tmp_path / "sc" / "full_f0" / "best.pt", weights_only=False)
     assert {"mask_decoder", "box", "head"} <= set(st)
     log = pd.read_csv(tmp_path / "sc" / "full_f0" / "log.csv")
     assert list(log.epoch) == [0, 1] and log.loc[0, "sc"] == pytest.approx(log.loc[0, "sam"])   # no-op at epoch 0
+    lu = pd.read_csv(tmp_path / "sc" / "union_f0" / "log.csv")
+    assert lu.loc[0, "sc"] == pytest.approx(lu.loc[0, "fmax"]) and "score" in lu        # v2 starts at the union
 
 
 def test_eval_and_analyse_smoke(tmp_path):
