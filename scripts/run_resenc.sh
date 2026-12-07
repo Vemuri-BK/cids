@@ -4,12 +4,13 @@
 #   bash scripts/run_resenc.sh check        # split, disk, GPU
 #   bash scripts/run_resenc.sh preprocess   # plan + preprocess for ResEnc-M (CPU, ~30-90 min)
 #   bash scripts/run_resenc.sh train        # 1000 epochs on GPU 0, auto-resume after crashes
-#   bash scripts/run_resenc.sh status       # last log lines
+#   bash scripts/run_resenc.sh status       # last log lines + current epoch
+#   bash scripts/run_resenc.sh stop         # stop the run cleanly (kills the retry loop and nnU-Net)
 set -u
 STEP="${1:-}"
 source ~/nnunet/env.sh
 source ~/venvs/nnunet/bin/activate
-export CUDA_VISIBLE_DEVICES=0 nnUNet_compile=f nnUNet_n_proc_DA=4 BLOSC_NTHREADS=1
+export CUDA_VISIBLE_DEVICES=0 nnUNet_compile=f nnUNet_n_proc_DA=4 BLOSC_NTHREADS=1 PYTHONUNBUFFERED=1
 DS=501
 DSNAME=Dataset501_MAMAMIA3ch
 PLANS=nnUNetResEncUNetMPlans
@@ -35,7 +36,9 @@ PY
   train)
     for try in $(seq 1 20); do
       if [ -f "$OUT/checkpoint_final.pth" ]; then echo "training finished" | tee -a "$LOG"; break; fi
-      RESUME=""; [ -f "$OUT/checkpoint_latest.pth" ] && RESUME="--c"
+      # resume from checkpoint_latest (every 50 epochs) or, before the first one, checkpoint_best (saved whenever the
+      # smoothed Dice improves; holds weights + optimizer + epoch). nnU-Net's --c tries final > latest > best.
+      RESUME=""; { [ -f "$OUT/checkpoint_latest.pth" ] || [ -f "$OUT/checkpoint_best.pth" ]; } && RESUME="--c"
       echo "=== attempt $try $(date) resume=[$RESUME] ===" | tee -a "$LOG"
       nnUNetv2_train $DS 3d_fullres 0 -p $PLANS --npz $RESUME 2>&1 | tee -a "$LOG"
       if [ "${PIPESTATUS[0]}" -eq 0 ]; then echo "training exited normally" | tee -a "$LOG"; break; fi
@@ -44,8 +47,16 @@ PY
     ;;
   status)
     tail -n 8 "$LOG"
+    grep -ohE "Epoch [0-9]+" "$OUT"/training_log_*.txt 2>/dev/null | tail -1
     ls -la "$OUT" 2>/dev/null | grep -E "checkpoint|validation" || true
     ;;
+  stop)
+    tmux kill-session -t resenc 2>/dev/null || true
+    pkill -f "nnUNetv2_train $DS" || true
+    sleep 3
+    if pgrep -f "nnUNetv2_train $DS" >/dev/null; then echo "still running: try again"; else echo "stopped"; fi
+    ls -la "$OUT" 2>/dev/null | grep checkpoint || echo "no checkpoint yet"
+    ;;
   *)
-    echo "usage: bash scripts/run_resenc.sh {check|preprocess|train|status}"; exit 1 ;;
+    echo "usage: bash scripts/run_resenc.sh {check|preprocess|train|status|stop}"; exit 1 ;;
 esac
