@@ -26,7 +26,7 @@ def test_render_three_views_with_outlines():
     px = np.array(ims[0])
     assert ((px == V.COLOURS[0]).all(-1)).sum() > 20          # blob outline drawn in its colour
     card = V.blob_card(sub, [b1, b2], [2, 1])
-    assert card.splitlines()[0].startswith("Blob 1") and "100%" in card.splitlines()[1]
+    assert card.splitlines()[0].startswith("Blob 1") and "mean enhancement strongest of 2" in card.splitlines()[1]
     pr = V.build_prompt(card, 2, [2])
     assert "A = keep the current selection (blob 2)" in pr and "1 = only blob 1" in pr
 

@@ -51,6 +51,7 @@ REL2 = ["rel_seg_prob", "rel_ring_cnr"]
 TAU_GRID = [round(x, 2) for x in np.arange(0.0, 1.0001, 0.05)] + [9.0]     # 9.0 = never switch
 COLOURS = [(255, 60, 60), (60, 255, 60), (60, 200, 255), (255, 230, 40), (255, 80, 255)]
 SIZE = 448
+MARGIN_MM = 40
 GATE = dict(G1="CI lower bound of mean Dice(agent) - Dice(jury) > 0 over 1,080 train OOF and #Dice<0.1 not higher",
             G2="CI lower bound of mean Dice(agent_full) - Dice(agent_blank) > 0 (the image is used)",
             policy="switch to argmax blob only if p_blob - p_keep >= tau; tau by mean Dice, cross-fitted on S3k folds",
@@ -75,10 +76,26 @@ def _square(a: np.ndarray, fill=0) -> np.ndarray:
     return out
 
 
+def crop_to_blobs(sub, fg, blobs, margin=MARGIN_MM):
+    """Crop the volume to the box around all blobs + margin (1 mm voxels): keeps the breast, drops most of the
+    heart / chest wall, which otherwise dominates the MIP brightness."""
+    u = np.zeros(sub.shape, bool)
+    for b in blobs:
+        u |= b
+    if not u.any():
+        return sub, fg, blobs
+    idx = np.argwhere(u)
+    lo = np.maximum(idx.min(0) - margin, 0)
+    hi = np.minimum(idx.max(0) + margin + 1, sub.shape)
+    sl = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))
+    return sub[sl], fg[sl], [b[sl] for b in blobs]
+
+
 def render_views(sub: np.ndarray, fg: np.ndarray, blobs: list, numbers: list, size: int = SIZE):
     """Three MIPs (one per axis) of the subtraction volume with blob outlines and numbers. Returns 3 PIL images."""
     from PIL import Image, ImageDraw, ImageFont
     from scipy import ndimage
+    sub, fg, blobs = crop_to_blobs(sub, fg, blobs)
     vals = sub[fg] if fg.any() else sub.ravel()
     hi = float(np.percentile(vals, 99.5)) if vals.size else 1.0
     hi = hi if hi > 0 else 1.0
@@ -121,17 +138,24 @@ def render_views(sub: np.ndarray, fg: np.ndarray, blobs: list, numbers: list, si
     return ims
 
 
+def _ordinal(n):
+    return {1: "strongest", 2: "2nd strongest", 3: "3rd strongest"}.get(n, f"{n}th strongest")
+
+
 def blob_card(sub, blobs, numbers):
-    """Text facts per blob (no labels, no jury scores)."""
+    """Text facts per blob (no labels, no jury scores). Enhancement as ranks among the candidates, because the cached
+    pre/post images were scaled separately, so post - pre is only a relative enhancement map (it can be negative)."""
     rows = []
     for b, n in zip(blobs, numbers):
         v = sub[b] if b.any() else np.zeros(1)
         rows.append(dict(number=int(n), ml=float(b.sum()) / 1000.0, mean=float(v.mean()), peak=float(np.percentile(v, 95))))
-    mm, pk = max(r["mean"] for r in rows) or 1.0, max(r["peak"] for r in rows) or 1.0
+    K = len(rows)
+    rm = {r["number"]: i + 1 for i, r in enumerate(sorted(rows, key=lambda r: -r["mean"]))}
+    rp = {r["number"]: i + 1 for i, r in enumerate(sorted(rows, key=lambda r: -r["peak"]))}
     lines = []
     for r in sorted(rows, key=lambda r: r["number"]):
-        lines.append(f"Blob {r['number']}: volume {r['ml']:.2f} ml, mean enhancement {100 * r['mean'] / mm:.0f}% "
-                     f"and peak enhancement {100 * r['peak'] / pk:.0f}% of the strongest candidate.")
+        lines.append(f"Blob {r['number']}: volume {r['ml']:.2f} ml; mean enhancement {_ordinal(rm[r['number']])} of {K}; "
+                     f"peak enhancement {_ordinal(rp[r['number']])} of {K}.")
     return "\n".join(lines)
 
 
