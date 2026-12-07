@@ -62,7 +62,15 @@ SYSTEM_TOOLS = (
     "  FINAL {{\"volume_ml\": number, \"longest_diameter_mm\": number, \"t_stage\": \"T1|T2|T3|T0\", "
     "\"multifocal\": true|false, \"side\": \"image left|image right\"}}\n"
     "Use the AJCC size rule: T1 <= 20 mm, T2 > 20 and <= 50 mm, T3 > 50 mm; T0 if no tumour is found. "
-    "Copy measured numbers exactly; never invent them.")
+    "Copy measured numbers exactly; never invent them. Do not explain; write only the one line.\n"
+    "Example of a complete exchange (numbers are illustrative only):\n"
+    "  you: CALL segment_tumour()\n"
+    "  tool: TOOL RESULT segment_tumour: {{\"mask_id\": \"auto\", \"qc_risk\": 0.1}}\n"
+    "  you: CALL measure(auto)\n"
+    "  tool: TOOL RESULT measure: {{\"mask_id\": \"auto\", \"volume_ml\": 4.2, \"longest_diameter_mm\": 31.0, "
+    "\"n_lesions\": 1, \"side\": \"image left\"}}\n"
+    "  you: FINAL {{\"volume_ml\": 4.2, \"longest_diameter_mm\": 31.0, \"t_stage\": \"T2\", \"multifocal\": false, "
+    "\"side\": \"image left\"}}")
 CLICK_LINE = ("  request_clinician_click() -> a radiologist clicks the tumour once and the mask is repaired as 'click' "
               "(about 5 seconds of clinician time). Useful when the automatic mask may be on the wrong region or empty.\n")
 CALIPER_LINE = ("  request_caliper_measurement() -> a radiologist measures the longest tumour diameter with a caliper "
@@ -76,7 +84,7 @@ SYSTEM_ALONE = ("You are a breast MRI radiologist. The three images are maximum 
                 "Answer with one line: FINAL {\"volume_ml\": number, \"longest_diameter_mm\": number, "
                 "\"t_stage\": \"T1|T2|T3|T0\", \"multifocal\": true|false, \"side\": \"image left|image right\"}. "
                 "Use the AJCC size rule: T1 <= 20 mm, T2 <= 50 mm, T3 > 50 mm.")
-MAX_STEPS = 6
+MAX_STEPS = 8
 SIDE_NAME = {-1: "image left", 1: "image right", 0: "none"}
 
 
@@ -105,7 +113,7 @@ class Toolbox:
             out = dict(caliper_longest_diameter_mm=round(float(self.m["expert"]["diameter_mm"]), 1),
                        note="radiologist caliper measurement of the largest lesion")
         elif name == "measure":
-            mid = (arg or "").strip().strip("'\"") or ("expert" if self.expert_only else "auto")
+            mid = (arg or "").split("=", 1)[-1].strip().strip("'\"") or ("expert" if self.expert_only else "auto")
             if mid not in self.available:
                 out = dict(error=f"unknown mask_id '{mid}'; available: {sorted(self.available)}")
             else:
@@ -125,7 +133,8 @@ FINAL_RE = re.compile(r"FINAL\s*(\{.*\})", re.S)
 
 def parse_turn(text):
     """('final', dict) | ('call', (name, arg)) | ('none', text)."""
-    m = FINAL_RE.search(text)
+    ms = list(FINAL_RE.finditer(text))
+    m = ms[-1] if ms else None
     if m:
         raw = m.group(1)
         raw = raw[:raw.rfind("}") + 1]
@@ -136,8 +145,9 @@ def parse_turn(text):
                 return "final", json.loads(raw.replace("True", "true").replace("False", "false"))
             except Exception:
                 return "none", text
-    m = CALL_RE.search(text)
-    if m:
+    calls = list(CALL_RE.finditer(text))
+    if calls:
+        m = calls[-1]
         return "call", (m.group(1).lower(), m.group(2))
     return "none", text
 
@@ -266,7 +276,7 @@ def step_run(a, out):
                    clicked=bool(tb.clicked) if tb else False, calipered=bool(tb.calipered) if tb else False,
                    final=json.dumps(ep["final"]),
                    tools=json.dumps(tb.log) if tb else "[]",
-                   transcript=json.dumps([x["text"] for x in ep["transcript"][2:]])[:4000])
+                   transcript=json.dumps([x["text"][:400] for x in ep["transcript"][2:]]))
         pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
         if (i + 1) % 25 == 0:
             print(f"{i + 1}/{len(todo)} ({(time.time() - t0) / (i + 1):.1f} s per patient)", flush=True)
@@ -312,6 +322,10 @@ def grade_runs(runs, m):
 
 
 def summarise_grades(g):
+    for c in ("t_ok", "side_ok", "multi_ok", "vol", "diam", "vol_true", "diam_true", "reasoning_error", "faithful",
+              "steps", "calipered"):
+        if c not in g:
+            g[c] = np.nan
     out = []
     for (split, cond), x in g.groupby(["split", "condition"]):
         y = x[x.answered]
@@ -349,6 +363,8 @@ def agent_vs_rule(g, m5a, mres, qc_csvs):
         for pol in ("routed", "all_click", "all_caliper"):
             ok, sec, _ = R.policy_vec(t, order, n, pol)
             out[f"{pol}_t_acc"], out[f"{pol}_minutes"] = float(ok.mean()), float(sec.sum() / 60)
+            # EXPLORATORY: same clinician MINUTES as the agent used
+            out[f"{pol}_t_acc_equal_minutes"] = R.acc_at_minutes(R.minutes_curve(t, order, pol), out["agent_minutes"])
         res[split] = out
     return res
 
@@ -386,7 +402,7 @@ def main(argv=None):
     ap.add_argument("--quant", default="bf16", choices=["4bit", "bf16"])
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--prefill", default="<|channel>thought\n<channel|>")
-    ap.add_argument("--max_new_tokens", type=int, default=160)
+    ap.add_argument("--max_new_tokens", type=int, default=320)
     ap.add_argument("--max_soft_tokens", type=int, default=560)
     ap.add_argument("--limit", type=int, default=0, help="first N patients per split (smoke run)")
     a = ap.parse_args(argv)

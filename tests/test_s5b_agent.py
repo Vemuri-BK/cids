@@ -127,3 +127,15 @@ def test_hallucinated_number_is_unfaithful():
                                      side="image right")), tools=json.dumps(tb.log), transcript="[]")
     g = B.grade_runs(pd.DataFrame([run]), m)
     assert not g.faithful.iloc[0] and g.t_ok.iloc[0]
+
+
+def test_keyword_argument_and_last_call_and_unanswered_grading():
+    m = meas("k")
+    tb = B.Toolbox(m, 0.1, 10, allow_click=True)
+    tb.call("segment_tumour", "")
+    assert tb.call("measure", 'mask_id="auto"')["longest_diameter_mm"] == 24.0
+    assert B.parse_turn("I think CALL segment_tumour() first.\nCALL measure(auto)") == ("call", ("measure", "auto"))
+    run = dict(split="train_oof", cache_id="k", condition="tools", steps=8, clicked=False, calipered=False,
+               final=json.dumps(None), tools="[]", transcript="[]")
+    s = B.summarise_grades(B.grade_runs(pd.DataFrame([run]), m))
+    assert s.answered.iloc[0] == 0.0 and s.t_stage_acc.iloc[0] == 0.0

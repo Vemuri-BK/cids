@@ -57,3 +57,15 @@ def test_routing_beats_all_click_and_is_cheaper_than_all_caliper(tmp_path):
     cur = pd.read_csv(tmp_path / "o" / "routing_curves.csv")
     at = cur[(cur.split == "train_oof") & (cur.budget == 0.20)].set_index("policy")
     assert at.loc["routed", "t_stage_acc"] == 1.0 and at.loc["routed", "clinician_min"] < at.loc["all_caliper", "clinician_min"]
+
+
+def test_equal_time_curves(tmp_path):
+    m5a, mres, qc = _data(400)
+    qc.to_csv(tmp_path / "qc.csv", index=False)
+    t = R.table(m5a, mres)
+    rows, pts = R.equal_time(t, tmp_path / "qc.csv", "train_oof")
+    df = pd.DataFrame(rows)
+    assert set(df.best) <= {"all_click", "all_caliper", "routed"}
+    assert (df[["all_click", "all_caliper", "routed"]].diff().fillna(0) >= -1e-12).all().all()   # more time never hurts
+    c = R.minutes_curve(t, R.A.qc_order(tmp_path / "qc.csv", t.index), "all_caliper")
+    assert R.acc_at_minutes(c, 0) == c[0][1] and R.acc_at_minutes(c, 1e9) == 1.0

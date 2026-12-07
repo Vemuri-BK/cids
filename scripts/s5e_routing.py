@@ -14,6 +14,8 @@ Cost model (clinician seconds; reported, sensitivity in claims): click 5 s, cali
 Frozen claims (routing_rule.json written before analysis; train OOF 1,080 decides; val reported)
     C8  at b = 10%: routed > all_click in T-stage accuracy (paired bootstrap 95% CI lower bound > 0)
     C9  at b = 10%: routed >= all_caliper - 0.005 in T-stage accuracy, with fewer clinician seconds (reported)
+EXPLORATORY (added after C9, labelled as such): accuracy vs clinician MINUTES for each policy (1% budget steps), and
+    the best policy at fixed time budgets -> equal_time.csv, minutes_curves.csv
 """
 from __future__ import annotations
 
@@ -98,6 +100,38 @@ def analyse(t, qc_csv, split, B):
     return rows, claims
 
 
+MINUTE_GRID = [2, 5, 10, 15, 20, 30, 45, 60, 90, 120]
+
+
+def minutes_curve(t, order, pol, step=0.01):
+    """(minutes, accuracy) as the QC budget grows in 1% steps (EXPLORATORY: equal-clinician-time view)."""
+    pts = []
+    for b in np.arange(0, 1.0 + 1e-9, step):
+        ok, sec, _ = policy_vec(t, order, int(np.ceil(b * len(t))), pol)
+        pts.append((float(sec.sum() / 60), float(ok.mean())))
+    return pts
+
+
+def acc_at_minutes(pts, minutes):
+    """Best accuracy reachable without exceeding `minutes` of clinician time on this policy's curve."""
+    ok = [a for m, a in pts if m <= minutes + 1e-9]
+    return max(ok) if ok else np.nan
+
+
+def equal_time(t, qc_csv, split):
+    order = A.qc_order(qc_csv, t.index)
+    curves = {p: minutes_curve(t, order, p) for p in ("all_click", "all_caliper", "routed")}
+    rows = []
+    for mnt in MINUTE_GRID:
+        r = dict(split=split, minutes_per_1000_patients=round(mnt * 1000 / len(t), 1), minutes=mnt)
+        for p, pts in curves.items():
+            r[p] = acc_at_minutes(pts, mnt)
+        r["best"] = max(("all_click", "all_caliper", "routed"), key=lambda p: (r[p] if np.isfinite(r[p]) else -1))
+        rows.append(r)
+    pts = [dict(split=split, policy=p, minutes=m, t_stage_acc=a) for p, c in curves.items() for m, a in c]
+    return rows, pts
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
@@ -111,7 +145,7 @@ def main(argv=None):
         (out / "routing_rule.json").write_text(json.dumps(RULE, indent=1))          # frozen before analysis
     m5a = pd.read_csv(Path(a.s5a).expanduser() / "measures.csv")
     mres = pd.read_csv(Path(a.s5d).expanduser() / "rescue_measures.csv")
-    allr, allc = [], {}
+    allr, allc, eq_rows, eq_pts = [], {}, [], []
     for split, qc in (("train_oof", a.qc_train), ("val", a.qc_val)):
         ms, mr = m5a[m5a.split == split], mres[mres.split == split]
         if not len(ms):
@@ -119,6 +153,8 @@ def main(argv=None):
         t = table(ms, mr)
         r, c = analyse(t, qc, split, RULE["bootstrap"])
         allr += r; allc[split] = c
+        et, pts = equal_time(t, qc, split)
+        eq_rows += et; eq_pts += pts
         t.to_csv(out / f"routing_table_{split}.csv")
     cur = pd.DataFrame(allr)
     cur.to_csv(out / "routing_curves.csv", index=False)
@@ -130,6 +166,11 @@ def main(argv=None):
     print(cur[cur.budget == 0.10][["split", "policy", "t_stage_acc", "clinician_min", "n_click", "n_caliper"]]
           .round(3).to_string(index=False))
     print("\nclaims:", json.dumps(allc, indent=1, default=bool))
+    eq = pd.DataFrame(eq_rows)
+    eq.to_csv(out / "equal_time.csv", index=False)
+    pd.DataFrame(eq_pts).to_csv(out / "minutes_curves.csv", index=False)
+    print("\nEXPLORATORY -- best T-stage accuracy for the same clinician time (minutes for this split):")
+    print(eq.round(3).to_string(index=False))
 
 
 if __name__ == "__main__":
