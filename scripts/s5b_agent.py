@@ -1,0 +1,367 @@
+"""S5b: MedGemma 2 clinical agent grounded by the CIDS cascade -- answers a clinician's questions about a breast
+DCE-MRI by calling tools, and decides when to ask the clinician for one click. Development data only. Test refused.
+
+Question asked for every patient (same wording):
+    "Report the tumour: total volume (ml), longest diameter of the largest lesion (mm), imaging T-stage
+     (T1/T2/T3 by size), whether it is multifocal, and its side (image left / image right)."
+
+Tools (their outputs are the S5a measurements of the corresponding mask: real computations, looked up at call time)
+    segment_tumour()             -> automatic Version 1 mask: mask_id 'auto', QC risk, QC risk percentile
+    measure(mask_id)             -> volume_ml, longest_diameter_mm, n_lesions, side
+    request_clinician_click()    -> the clinician clicks the tumour once; repaired mask_id 'click' (costs effort)
+Conditions
+    tools        segment + measure + request_clinician_click (the agent decides when to ask)
+    tools_noclk  segment + measure only (fully automatic agent)
+    tools_expert measure on the EXPERT mask only (upper bound: tests the agent's reasoning, not the masks)
+    alone        no tools: three subtraction MIPs of the scan, answer from the image (VLM without grounding)
+Protocol: text tool calls. The model writes one line  CALL <tool>(<args>)  or  FINAL {json}; tool results are
+returned as the next user turn. Thinking off (empty reasoning block pre-filled), greedy, <= 6 steps.
+
+Graded against the expert-mask answers (S5a 'expert' rows): T-stage accuracy, side, multifocal, volume CCC,
+diameter MAE; faithfulness (numbers in FINAL equal the tool outputs); clicks requested. The agent's click decision is
+compared with the QC rule at the SAME number of clicks (S5a policy 'qc'), and T-stage reasoning errors are counted
+(FINAL stage != AJCC rule applied to the agent's own diameter).
+
+Steps
+    --step render   CPU: plain subtraction MIPs for the 'alone' condition (no outlines)
+    --step run      GPU: --condition {tools,tools_noclk,tools_expert,alone} -> runs_<condition>.csv (resumable)
+    --step grade    CPU: grades every finished condition -> grades.csv, agent_vs_rule.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "scripts"))
+import s5a_answers as A  # noqa: E402
+
+QUESTION = ("Report the tumour for this breast DCE-MRI: total tumour volume (ml), longest diameter of the largest "
+            "lesion (mm), imaging T-stage by size (T1, T2 or T3), whether it is multifocal (more than one lesion), "
+            "and its side (image left or image right).")
+FINAL_KEYS = ["volume_ml", "longest_diameter_mm", "t_stage", "multifocal", "side"]
+SYSTEM_TOOLS = (
+    "You are a breast MRI reporting assistant. You cannot see the images; you must use tools.\n"
+    "Tools:\n"
+    "  segment_tumour() -> automatic tumour mask 'auto' with its quality-control risk (0 = reliable, 1 = likely wrong)\n"
+    "  measure(mask_id) -> volume_ml, longest_diameter_mm, n_lesions, side of a mask\n"
+    "{click_tool}"
+    "Reply with exactly one line per turn, either\n"
+    "  CALL tool_name(arguments)\n"
+    "or, when you have what you need,\n"
+    "  FINAL {{\"volume_ml\": number, \"longest_diameter_mm\": number, \"t_stage\": \"T1|T2|T3|T0\", "
+    "\"multifocal\": true|false, \"side\": \"image left|image right\"}}\n"
+    "Use the AJCC size rule: T1 <= 20 mm, T2 > 20 and <= 50 mm, T3 > 50 mm; T0 if no tumour is found. "
+    "Copy measured numbers exactly; never invent them.")
+CLICK_LINE = ("  request_clinician_click() -> a radiologist clicks the tumour once and the mask is repaired as 'click'. "
+              "This costs clinician time: use it only when the automatic mask is likely wrong.\n")
+SYSTEM_EXPERT = SYSTEM_TOOLS.replace("segment_tumour() -> automatic tumour mask 'auto' with its quality-control risk "
+                                     "(0 = reliable, 1 = likely wrong)", "the reference tumour mask is 'expert'")
+SYSTEM_ALONE = ("You are a breast MRI radiologist. The three images are maximum intensity projections of the "
+                "contrast subtraction MRI from three directions (about 1 pixel per mm before resizing). "
+                "Answer with one line: FINAL {\"volume_ml\": number, \"longest_diameter_mm\": number, "
+                "\"t_stage\": \"T1|T2|T3|T0\", \"multifocal\": true|false, \"side\": \"image left|image right\"}. "
+                "Use the AJCC size rule: T1 <= 20 mm, T2 <= 50 mm, T3 > 50 mm.")
+MAX_STEPS = 6
+SIDE_NAME = {-1: "image left", 1: "image right", 0: "none"}
+
+
+# ----------------------------------------------------------------------------------------------
+# tools (lookups of S5a measurements = the same computations, precomputed)
+# ----------------------------------------------------------------------------------------------
+class Toolbox:
+    def __init__(self, meas_patient: pd.DataFrame, qc_risk: float, qc_pct: float, allow_click: bool,
+                 expert_only: bool = False):
+        self.m = {r["mask"]: r for _, r in meas_patient.iterrows()}
+        self.qc_risk, self.qc_pct = qc_risk, qc_pct
+        self.allow_click, self.expert_only = allow_click, expert_only
+        self.available = {"expert"} if expert_only else set()
+        self.clicked = False
+        self.log = []
+
+    def call(self, name, arg):
+        if name == "segment_tumour" and not self.expert_only:
+            self.available.add("auto")
+            out = dict(mask_id="auto", qc_risk=round(self.qc_risk, 3), qc_risk_percentile=round(self.qc_pct, 1))
+        elif name == "request_clinician_click" and self.allow_click:
+            self.clicked = True; self.available.add("click")
+            out = dict(mask_id="click", note="mask repaired from one clinician click")
+        elif name == "measure":
+            mid = (arg or "").strip().strip("'\"") or ("expert" if self.expert_only else "auto")
+            if mid not in self.available:
+                out = dict(error=f"unknown mask_id '{mid}'; available: {sorted(self.available)}")
+            else:
+                r = self.m[mid]
+                out = dict(mask_id=mid, volume_ml=round(float(r["volume_ml"]), 2),
+                           longest_diameter_mm=round(float(r["diameter_mm"]), 1), n_lesions=int(r["n_lesions"]),
+                           side=SIDE_NAME[int(r["side"])])
+        else:
+            out = dict(error=f"tool '{name}' is not available")
+        self.log.append(dict(tool=name, arg=arg, out=out))
+        return out
+
+
+CALL_RE = re.compile(r"CALL\s+([a-z_]+)\s*\(([^)]*)\)", re.I)
+FINAL_RE = re.compile(r"FINAL\s*(\{.*\})", re.S)
+
+
+def parse_turn(text):
+    """('final', dict) | ('call', (name, arg)) | ('none', text)."""
+    m = FINAL_RE.search(text)
+    if m:
+        raw = m.group(1)
+        raw = raw[:raw.rfind("}") + 1]
+        try:
+            return "final", json.loads(raw)
+        except Exception:
+            try:
+                return "final", json.loads(raw.replace("True", "true").replace("False", "false"))
+            except Exception:
+                return "none", text
+    m = CALL_RE.search(text)
+    if m:
+        return "call", (m.group(1).lower(), m.group(2))
+    return "none", text
+
+
+def run_episode(generate, system, toolbox=None, images=None):
+    """generate(messages, images) -> text. Returns dict(final, steps, transcript)."""
+    msgs = [dict(role="system", text=system), dict(role="user", text=QUESTION)]
+    for step in range(MAX_STEPS):
+        out = generate(msgs, images)
+        msgs.append(dict(role="assistant", text=out))
+        kind, val = parse_turn(out)
+        if kind == "final":
+            return dict(final=val, steps=step + 1, transcript=msgs)
+        if kind == "call" and toolbox is not None:
+            res = toolbox.call(*val)
+            msgs.append(dict(role="user", text=f"TOOL RESULT {val[0]}: {json.dumps(res)}"))
+        else:
+            msgs.append(dict(role="user", text="Reply with one line: CALL tool_name(arguments) or FINAL {...}."))
+    return dict(final=None, steps=MAX_STEPS, transcript=msgs)
+
+
+# ----------------------------------------------------------------------------------------------
+# model wrapper
+# ----------------------------------------------------------------------------------------------
+class MedGemma:
+    def __init__(self, model_id, device, quant, prefill, max_new_tokens, max_soft_tokens):
+        import torch
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+        self.torch, self.device, self.prefill, self.max_new = torch, device, prefill, max_new_tokens
+        self.proc = AutoProcessor.from_pretrained(model_id)
+        kw = dict(dtype=torch.bfloat16, device_map={"": device})
+        if quant == "4bit":
+            from transformers import BitsAndBytesConfig
+            kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                                           bnb_4bit_compute_dtype=torch.bfloat16)
+        self.model = AutoModelForImageTextToText.from_pretrained(model_id, **kw).eval()
+        ip = getattr(self.proc, "image_processor", None)
+        if ip is not None and hasattr(ip, "max_soft_tokens"):
+            ip.max_soft_tokens = max_soft_tokens
+
+    def __call__(self, msgs, images=None):
+        chat = []
+        for i, m in enumerate(msgs):
+            content = [dict(type="text", text=m["text"])]
+            if images and m["role"] == "user" and i == 1:
+                content = [dict(type="image", image=im) for im in images] + content
+            chat.append(dict(role=m["role"], content=content))
+        text = self.proc.apply_chat_template(chat, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+        text += self.prefill
+        inp = self.proc(text=text, images=images if images else None, return_tensors="pt").to(self.device)
+        with self.torch.no_grad():
+            g = self.model.generate(**inp, max_new_tokens=self.max_new, do_sample=False)
+        return self.proc.tokenizer.decode(g[0, inp["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+
+
+# ----------------------------------------------------------------------------------------------
+# steps
+# ----------------------------------------------------------------------------------------------
+def load_inputs(a):
+    m = pd.read_csv(Path(a.s5a).expanduser() / "measures.csv")
+    qc = {}
+    for split, f in (("train_oof", a.qc_train), ("val", a.qc_val)):
+        r = pd.read_csv(Path(f).expanduser()).set_index("cache_id")
+        risk = r.risk_baseline.astype(float).copy()
+        risk[r.is_empty == 1] = 1.0
+        pct = risk.rank(pct=True) * 100
+        qc[split] = (risk, pct)
+    return m, qc
+
+
+def patients(m, a):
+    ids = m[m["mask"] == "expert"][["split", "cache_id"]].drop_duplicates()
+    if a.limit:
+        ids = ids.groupby("split").head(a.limit)
+    return list(ids.itertuples(index=False))
+
+
+def step_render(a, out):
+    from cids.data.cache import find_cache_root, load_case
+    from cids.provenance import require_cases
+    import s4c_vlm_reader as R
+    root = find_cache_root(str(Path(a.cache_root).expanduser()) if a.cache_root else "")
+    sp = pd.read_csv(a.splits)
+    m = pd.read_csv(Path(a.s5a).expanduser() / "measures.csv")
+    want = set(m.cache_id)
+    for split, cs in (("train_oof", "train"), ("val", "val")):
+        d = out / "render" / split; d.mkdir(parents=True, exist_ok=True)
+        for i, (cid, path) in enumerate(require_cases(sp, root, cs)):
+            if cid not in want or all((d / f"{cid}_{v}.png").exists() for v in range(3)):
+                continue
+            img, _ = load_case(path)
+            for v, im in enumerate(R.render_views(img[1] - img[0], img[1] > 0, [], [])):
+                im.save(d / f"{cid}_{v}.png")
+            if (i + 1) % 100 == 0:
+                print(f"render {split}: {i + 1}", flush=True)
+    print("render done")
+
+
+def step_run(a, out):
+    from PIL import Image
+    m, qc = load_inputs(a)
+    f = out / f"runs_{a.condition}.csv"
+    done = set(map(tuple, pd.read_csv(f)[["split", "cache_id"]].values)) if f.exists() else set()
+    model = MedGemma(a.model, a.device, a.quant, a.prefill, a.max_new_tokens, a.max_soft_tokens)
+    system = dict(tools=SYSTEM_TOOLS.format(click_tool=CLICK_LINE), tools_noclk=SYSTEM_TOOLS.format(click_tool=""),
+                  tools_expert=SYSTEM_EXPERT.format(click_tool=""), alone=SYSTEM_ALONE)[a.condition]
+    todo = [p for p in patients(m, a) if (p.split, p.cache_id) not in done]
+    print(f"S5b run | condition {a.condition} | {len(todo)} patients to do", flush=True)
+    t0 = time.time()
+    for i, p in enumerate(todo):
+        mp = m[(m.split == p.split) & (m.cache_id == p.cache_id)]
+        risk, pct = qc[p.split][0].get(p.cache_id, 0.0), qc[p.split][1].get(p.cache_id, 0.0)
+        if a.condition == "alone":
+            ims = [Image.open(out / "render" / p.split / f"{p.cache_id}_{v}.png").convert("RGB") for v in range(3)]
+            ep, tb = run_episode(model, system, None, ims), None
+        else:
+            tb = Toolbox(mp, risk, pct, allow_click=(a.condition == "tools"), expert_only=(a.condition == "tools_expert"))
+            ep = run_episode(model, system, tb)
+        row = dict(split=p.split, cache_id=p.cache_id, condition=a.condition, steps=ep["steps"],
+                   clicked=bool(tb.clicked) if tb else False, final=json.dumps(ep["final"]),
+                   tools=json.dumps(tb.log) if tb else "[]",
+                   transcript=json.dumps([x["text"] for x in ep["transcript"][2:]])[:4000])
+        pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
+        if (i + 1) % 25 == 0:
+            print(f"{i + 1}/{len(todo)} ({(time.time() - t0) / (i + 1):.1f} s per patient)", flush=True)
+    print(f"-> {f}")
+
+
+def _num(x):
+    try:
+        return float(re.findall(r"-?\d+\.?\d*", str(x))[0])
+    except Exception:
+        return np.nan
+
+
+def grade_runs(runs, m):
+    """Per patient: correctness of the agent's FINAL vs expert answers + faithfulness to the tool outputs."""
+    e = m[m["mask"] == "expert"].set_index(["split", "cache_id"])
+    rows = []
+    for r in runs.itertuples(index=False):
+        fin = json.loads(r.final) if isinstance(r.final, str) else None
+        ex = e.loc[(r.split, r.cache_id)]
+        if not isinstance(fin, dict):
+            rows.append(dict(split=r.split, cache_id=r.cache_id, condition=r.condition, answered=False,
+                             clicked=bool(r.clicked))); continue
+        vol, diam = _num(fin.get("volume_ml")), _num(fin.get("longest_diameter_mm"))
+        ts = str(fin.get("t_stage", "")).upper().strip()
+        side = str(fin.get("side", "")).lower()
+        side_code = -1 if "left" in side else (1 if "right" in side else 0)
+        mf = str(fin.get("multifocal", "")).lower() in ("true", "yes", "1")
+        rule_ts = A.t_stage(diam, empty=not (diam > 0)) if np.isfinite(diam) else "?"
+        tools = json.loads(r.tools) if isinstance(r.tools, str) else []
+        meas = [t["out"] for t in tools if t["tool"] == "measure" and "volume_ml" in t["out"]]
+        faithful = (bool(meas) and np.isfinite(vol) and np.isfinite(diam) and
+                    abs(vol - meas[-1]["volume_ml"]) <= 0.01 + 1e-9 and abs(diam - meas[-1]["longest_diameter_mm"]) <= 0.1 + 1e-9)
+        rows.append(dict(split=r.split, cache_id=r.cache_id, condition=r.condition, answered=True,
+                         clicked=bool(r.clicked), t_ok=(ts == ex.t_stage), side_ok=(side_code == int(ex.side)),
+                         multi_ok=(mf == bool(ex.multifocal)), vol=vol, diam=diam, vol_true=ex.volume_ml,
+                         diam_true=ex.diameter_mm, reasoning_error=(ts != rule_ts), faithful=faithful,
+                         steps=r.steps))
+    return pd.DataFrame(rows)
+
+
+def summarise_grades(g):
+    out = []
+    for (split, cond), x in g.groupby(["split", "condition"]):
+        y = x[x.answered]
+        out.append(dict(split=split, condition=cond, n=len(x), answered=float(x.answered.mean()),
+                        t_stage_acc=float(x.t_ok.fillna(False).mean()), side_acc=float(x.side_ok.fillna(False).mean()),
+                        multifocal_acc=float(x.multi_ok.fillna(False).mean()),
+                        volume_ccc=A.ccc(y.vol.fillna(0), y.vol_true) if len(y) else np.nan,
+                        diameter_mae_mm=float(np.nanmean(np.abs(y.diam - y.diam_true))) if len(y) else np.nan,
+                        reasoning_errors=int(y.reasoning_error.sum()), faithful=float(y.faithful.mean()) if len(y) else np.nan,
+                        clicks=int(x.clicked.sum()), click_rate=float(x.clicked.mean()), mean_steps=float(y.steps.mean())))
+    return pd.DataFrame(out)
+
+
+def agent_vs_rule(g, m, qc_csvs):
+    """Agent's own click choices vs the QC rule with the SAME number of clicks (T-stage accuracy)."""
+    res = {}
+    x = g[g.condition == "tools"]
+    for split, f in qc_csvs.items():
+        xs = x[x.split == split]
+        if not len(xs):
+            continue
+        ms = m[(m.split == split) & m.cache_id.isin(xs.cache_id)]
+        ct, e = A.correct_table(ms)
+        n = int(xs.clicked.sum())
+        order = A.qc_order(f, e.index)
+        rev = pd.Series(False, index=e.index); rev[order[:n]] = True
+        rule = A.policy(ct, e, rev).t_ok.mean()
+        own = pd.Series(xs.set_index("cache_id").clicked.reindex(e.index).fillna(False).astype(bool))
+        own_masks = A.policy(ct, e, own).t_ok.mean()
+        res[split] = dict(n=len(xs), clicks=n, agent_t_acc=float(xs.t_ok.fillna(False).mean()),
+                          agent_choice_with_exact_answers=float(own_masks), qc_rule_same_clicks=float(rule))
+    return res
+
+
+def step_grade(a, out):
+    m, _ = load_inputs(a)
+    runs = [pd.read_csv(f) for f in sorted(out.glob("runs_*.csv"))]
+    if not runs:
+        raise SystemExit("no runs_*.csv yet")
+    g = grade_runs(pd.concat(runs), m)
+    g.to_csv(out / "grades_per_patient.csv", index=False)
+    s = summarise_grades(g)
+    s.to_csv(out / "grades.csv", index=False)
+    vr = agent_vs_rule(g, m, {"train_oof": a.qc_train, "val": a.qc_val})
+    (out / "agent_vs_rule.json").write_text(json.dumps(vr, indent=1))
+    pd.set_option("display.width", 250)
+    print(s.round(3).to_string(index=False))
+    print("\nagent click choice vs QC rule at the same number of clicks:", json.dumps(vr, indent=1))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--step", required=True, choices=["render", "run", "grade"])
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--condition", default="tools", choices=["tools", "tools_noclk", "tools_expert", "alone"])
+    ap.add_argument("--s5a", default=str(ROOT / "outputs" / "s5a_answers"))
+    ap.add_argument("--qc_train", default=str(ROOT / "outputs" / "s3n_qc" / "train_oof_review.csv"))
+    ap.add_argument("--qc_val", default=str(ROOT / "outputs" / "s3n_qc" / "val_review.csv"))
+    ap.add_argument("--cache_root", default="")
+    ap.add_argument("--splits", default=str(ROOT / "configs" / "splits.csv"))
+    ap.add_argument("--model", default="google/medgemma-2-E4B-it")
+    ap.add_argument("--quant", default="bf16", choices=["4bit", "bf16"])
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--prefill", default="<|channel>thought\n<channel|>")
+    ap.add_argument("--max_new_tokens", type=int, default=160)
+    ap.add_argument("--max_soft_tokens", type=int, default=560)
+    ap.add_argument("--limit", type=int, default=0, help="first N patients per split (smoke run)")
+    a = ap.parse_args(argv)
+    out = Path(a.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
+    dict(render=step_render, run=step_run, grade=step_grade)[a.step](a, out)
+
+
+if __name__ == "__main__":
+    main()
