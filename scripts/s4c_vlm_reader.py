@@ -245,9 +245,10 @@ def option_token_ids(tok, chars):
 
 
 def answer_position(seq, tok, allowed, ids):
-    """Index of the answer token: the first generated token that is not whitespace, after any reasoning-channel block
-    (Gemma 4 may open '<|channel>...<channel|>'). If that token is not an allowed option (the model starts a
-    sentence instead), there is no answer: returns None, and the policy keeps the jury's choice."""
+    """Answer slot: the first generated token that is not whitespace, after any reasoning-channel block
+    (Gemma 4 may open '<|channel>...<channel|>'). Returns (slot, is_option, 0.0). The option probabilities are read
+    at this slot and renormalised over the options (standard multiple-choice logit scoring), also when the model
+    would rather start a sentence there (is_option False; coverage records the mass on the options)."""
     allowed_ids = {i: c for c in allowed for i in ids[c]}
     in_channel = False
     for i, t in enumerate(seq):
@@ -260,8 +261,8 @@ def answer_position(seq, tok, allowed, ids):
             continue
         if in_channel or piece.strip() == "":
             continue
-        return (i if t in allowed_ids else None), {}, 0.0
-    return None, {}, 0.0
+        return i, bool(t in allowed_ids), 0.0
+    return None, False, 0.0
 
 
 def step_score(a, out):
@@ -309,8 +310,7 @@ def step_score(a, out):
                 g = model.generate(**inp, max_new_tokens=a.max_new_tokens, do_sample=False, output_logits=True,
                                    return_dict_in_generate=True)
             seq = g.sequences[0, inp["input_ids"].shape[1]:].tolist()
-            found, _, _ = answer_position(seq, tok, allowed, ids)
-            step = found                                                   # first non-space token, if it is an option
+            step, is_opt, _ = answer_position(seq, tok, allowed, ids)
             mass, cov = {}, 0.0
             if step is not None:
                 prob = torch.softmax(g.logits[step][0].float(), -1)
@@ -318,7 +318,7 @@ def step_score(a, out):
                 cov = sum(mass.values())
             raw = tok.decode(seq, skip_special_tokens=False).replace("\n", " ")[:300]
             row = dict(split=r.split, cache_id=r.cache_id, condition=cond, coverage=cov,
-                       answer_step=-1 if step is None else step, first_answer_token=-1 if found is None else found,
+                       answer_step=-1 if step is None else step, answered_option=is_opt,
                        raw=raw,
                        **{f"p_{c}": (mass[c] / cov if (c in mass and cov > 0) else np.nan) for c in "A12345"})
             pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)

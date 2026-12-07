@@ -93,6 +93,7 @@ def test_answer_found_after_channel_block():
     tok = _Tok()
     assert V.answer_position([0, 1, 4, 2, 5], tok, ["A", "1", "2"], ids)[0] == 4      # '1' inside thought ignored
     assert V.answer_position([3], tok, ["A", "1", "2"], ids)[0] == 0                   # plain answer
-    assert V.answer_position([6, 6], tok, ["A", "1", "2"], ids)[0] is None             # no answer
+    assert V.answer_position([6, 6], tok, ["A", "1", "2"], ids)[:2] == (0, False)      # sentence: slot 0, not an option
     assert V.answer_position([7, 5], tok, ["A", "1", "2"], ids)[0] == 1                # leading space skipped
-    assert V.answer_position([6, 3], tok, ["A", "1", "2"], ids)[0] is None             # 'A' inside a sentence ignored
+    assert V.answer_position([6, 3], tok, ["A", "1", "2"], ids)[0] == 0                # slot = first word, not a later 'A'
+    assert V.answer_position([7, 7], tok, ["A", "1", "2"], ids)[0] is None             # only spaces
