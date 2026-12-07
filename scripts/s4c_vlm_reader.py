@@ -307,14 +307,17 @@ def step_score(a, out):
                 g = model.generate(**inp, max_new_tokens=a.max_new_tokens, do_sample=False, output_logits=True,
                                    return_dict_in_generate=True)
             seq = g.sequences[0, inp["input_ids"].shape[1]:].tolist()
-            step, mass, cov = answer_position(seq, tok, allowed, ids)
+            found, _, _ = answer_position(seq, tok, allowed, ids)
+            step = 0 if a.prefill.endswith("Answer:") else found          # prefilled "Answer:" -> next token is the choice
+            mass, cov = {}, 0.0
             if step is not None:
                 prob = torch.softmax(g.logits[step][0].float(), -1)
                 mass = {c: float(prob[ids[c]].sum()) for c in allowed}
                 cov = sum(mass.values())
             raw = tok.decode(seq, skip_special_tokens=False).replace("\n", " ")[:300]
             row = dict(split=r.split, cache_id=r.cache_id, condition=cond, coverage=cov,
-                       answer_step=-1 if step is None else step, raw=raw,
+                       answer_step=-1 if step is None else step, first_answer_token=-1 if found is None else found,
+                       raw=raw,
                        **{f"p_{c}": (mass[c] / cov if (c in mass and cov > 0) else np.nan) for c in "A12345"})
             pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
             n += 1
@@ -466,7 +469,7 @@ def main(argv=None):
     ap.add_argument("--quant", default="4bit", choices=["4bit", "bf16"])
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--max_new_tokens", type=int, default=16)
-    ap.add_argument("--prefill", default="<|channel>thought\n<channel|>",
+    ap.add_argument("--prefill", default="<|channel>thought\n<channel|>Answer:",
                     help="appended to the model turn: an empty reasoning block so the next token is the answer; "
                          "'' lets the model think (then raise --max_new_tokens to ~1024)")
     ap.add_argument("--max_soft_tokens", type=int, default=560, choices=[70, 140, 280, 560, 1120])
