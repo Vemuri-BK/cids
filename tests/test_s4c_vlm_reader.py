@@ -78,3 +78,19 @@ def test_gate_fails_without_information():
     res, pp, gate = _run(False)
     assert not gate["pass"]
     assert abs(res[0]["diff_full"]) < 1e-12                   # uninformative agent never switches
+
+
+class _Tok:
+    """Fake tokenizer: id -> piece."""
+    P = {0: "<|channel>", 1: "thought", 2: "<channel|>", 3: "A", 4: "1", 5: "2", 6: "The"}
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(self.P[i] for i in ids)
+
+
+def test_answer_found_after_channel_block():
+    ids = {"A": [3], "1": [4], "2": [5]}
+    tok = _Tok()
+    assert V.answer_position([0, 1, 4, 2, 5], tok, ["A", "1", "2"], ids)[0] == 4      # '1' inside thought ignored
+    assert V.answer_position([3], tok, ["A", "1", "2"], ids)[0] == 0                   # plain answer
+    assert V.answer_position([6, 6], tok, ["A", "1", "2"], ids)[0] is None             # no answer

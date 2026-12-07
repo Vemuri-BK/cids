@@ -244,6 +244,24 @@ def option_token_ids(tok, chars):
     return ids
 
 
+def answer_position(seq, tok, allowed, ids):
+    """Index of the first generated token that is an allowed answer character, after any reasoning-channel block
+    (Gemma 4 may open '<|channel>...<channel|>' before the answer). Returns (step, {}, 0.0); step None if not found."""
+    allowed_ids = {i: c for c in allowed for i in ids[c]}
+    in_channel = False
+    for i, t in enumerate(seq):
+        piece = tok.decode([t], skip_special_tokens=False)
+        if "<|channel>" in piece:
+            in_channel = True
+            continue
+        if "<channel|>" in piece:
+            in_channel = False
+            continue
+        if not in_channel and t in allowed_ids:
+            return i, {}, 0.0
+    return None, {}, 0.0
+
+
 def step_score(a, out):
     import torch
     from PIL import Image
@@ -280,14 +298,19 @@ def step_score(a, out):
                                                 [{"type": "text", "text": r.prompt}]}]
             inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
                                            return_tensors="pt", enable_thinking=False).to(a.device)
-            with torch.no_grad():
-                logits = model(**inp).logits[0, -1].float()
-            prob = torch.softmax(logits, -1)
             allowed = ["A"] + [str(k) for k in range(1, int(r.K) + 1)]
-            mass = {c: float(prob[ids[c]].sum()) for c in allowed}
-            cov = sum(mass.values())
-            top = tok.decode([int(prob.argmax())])
-            row = dict(split=r.split, cache_id=r.cache_id, condition=cond, coverage=cov, top_token=top,
+            with torch.no_grad():
+                g = model.generate(**inp, max_new_tokens=a.max_new_tokens, do_sample=False, output_logits=True,
+                                   return_dict_in_generate=True)
+            seq = g.sequences[0, inp["input_ids"].shape[1]:].tolist()
+            step, mass, cov = answer_position(seq, tok, allowed, ids)
+            if step is not None:
+                prob = torch.softmax(g.logits[step][0].float(), -1)
+                mass = {c: float(prob[ids[c]].sum()) for c in allowed}
+                cov = sum(mass.values())
+            raw = tok.decode(seq, skip_special_tokens=False).replace("\n", " ")[:300]
+            row = dict(split=r.split, cache_id=r.cache_id, condition=cond, coverage=cov,
+                       answer_step=-1 if step is None else step, raw=raw,
                        **{f"p_{c}": (mass[c] / cov if (c in mass and cov > 0) else np.nan) for c in "A12345"})
             pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
             n += 1
@@ -438,6 +461,7 @@ def main(argv=None):
     ap.add_argument("--model", default="google/medgemma-2-E4B-it")
     ap.add_argument("--quant", default="4bit", choices=["4bit", "bf16"])
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--max_new_tokens", type=int, default=48)
     ap.add_argument("--max_soft_tokens", type=int, default=560, choices=[70, 140, 280, 560, 1120])
     ap.add_argument("--limit", type=int, default=0, help="smoke run: first N patients per split")
     ap.add_argument("--redo", action="store_true")
