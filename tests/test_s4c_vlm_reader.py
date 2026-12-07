@@ -82,7 +82,7 @@ def test_gate_fails_without_information():
 
 class _Tok:
     """Fake tokenizer: id -> piece."""
-    P = {0: "<|channel>", 1: "thought", 2: "<channel|>", 3: "A", 4: "1", 5: "2", 6: "The"}
+    P = {0: "<|channel>", 1: "thought", 2: "<channel|>", 3: "A", 4: "1", 5: "2", 6: "The", 7: " "}
 
     def decode(self, ids, skip_special_tokens=False):
         return "".join(self.P[i] for i in ids)
@@ -94,3 +94,5 @@ def test_answer_found_after_channel_block():
     assert V.answer_position([0, 1, 4, 2, 5], tok, ["A", "1", "2"], ids)[0] == 4      # '1' inside thought ignored
     assert V.answer_position([3], tok, ["A", "1", "2"], ids)[0] == 0                   # plain answer
     assert V.answer_position([6, 6], tok, ["A", "1", "2"], ids)[0] is None             # no answer
+    assert V.answer_position([7, 5], tok, ["A", "1", "2"], ids)[0] == 1                # leading space skipped
+    assert V.answer_position([6, 3], tok, ["A", "1", "2"], ids)[0] is None             # 'A' inside a sentence ignored

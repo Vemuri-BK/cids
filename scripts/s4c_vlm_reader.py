@@ -245,8 +245,9 @@ def option_token_ids(tok, chars):
 
 
 def answer_position(seq, tok, allowed, ids):
-    """Index of the first generated token that is an allowed answer character, after any reasoning-channel block
-    (Gemma 4 may open '<|channel>...<channel|>' before the answer). Returns (step, {}, 0.0); step None if not found."""
+    """Index of the answer token: the first generated token that is not whitespace, after any reasoning-channel block
+    (Gemma 4 may open '<|channel>...<channel|>'). If that token is not an allowed option (the model starts a
+    sentence instead), there is no answer: returns None, and the policy keeps the jury's choice."""
     allowed_ids = {i: c for c in allowed for i in ids[c]}
     in_channel = False
     for i, t in enumerate(seq):
@@ -257,8 +258,9 @@ def answer_position(seq, tok, allowed, ids):
         if "<channel|>" in piece:
             in_channel = False
             continue
-        if not in_channel and t in allowed_ids:
-            return i, {}, 0.0
+        if in_channel or piece.strip() == "":
+            continue
+        return (i if t in allowed_ids else None), {}, 0.0
     return None, {}, 0.0
 
 
@@ -308,7 +310,7 @@ def step_score(a, out):
                                    return_dict_in_generate=True)
             seq = g.sequences[0, inp["input_ids"].shape[1]:].tolist()
             found, _, _ = answer_position(seq, tok, allowed, ids)
-            step = 0 if a.prefill.endswith("Answer:") else found          # prefilled "Answer:" -> next token is the choice
+            step = found                                                   # first non-space token, if it is an option
             mass, cov = {}, 0.0
             if step is not None:
                 prob = torch.softmax(g.logits[step][0].float(), -1)
