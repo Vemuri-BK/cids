@@ -75,15 +75,47 @@ def test_grade_and_agent_vs_rule(tmp_path):
         tb = B.Toolbox(m[m.cache_id == f"p{i}"], risk, 100 * risk, allow_click=True)
         ep = B.run_episode(Scripted(), "sys", tb)
         runs.append(dict(split="train_oof", cache_id=f"p{i}", condition="tools", steps=ep["steps"], clicked=tb.clicked,
-                         final=json.dumps(ep["final"]), tools=json.dumps(tb.log), transcript="[]"))
+                         calipered=tb.calipered, final=json.dumps(ep["final"]), tools=json.dumps(tb.log), transcript="[]"))
     g = B.grade_runs(pd.DataFrame(runs), m)
     s = B.summarise_grades(g)
     assert s.t_stage_acc.iloc[0] == 1.0 and s.faithful.iloc[0] == 1.0 and s.clicks.iloc[0] == 3
     assert s.reasoning_errors.iloc[0] == 0
     qc = pd.DataFrame(dict(cache_id=[f"p{i}" for i in range(10)], risk_baseline=[0.9] * 3 + [0.1] * 7, is_empty=0))
     f = tmp_path / "qc.csv"; qc.to_csv(f, index=False)
-    vr = B.agent_vs_rule(g, m, {"train_oof": f})
-    assert vr["train_oof"]["clicks"] == 3 and vr["train_oof"]["qc_rule_same_clicks"] == 1.0
+    m5a = m[m["mask"] != "click"]
+    mres = m[m["mask"] == "click"].assign(mask="v1_rescue")
+    vr = B.agent_vs_rule(g, m5a, mres, {"train_oof": f})
+    assert vr["train_oof"]["agent_clicks"] == 3 and vr["train_oof"]["all_click_t_acc"] == 1.0
+
+
+class ScriptedCaliper(Scripted):
+    """Like Scripted, but asks for a caliper when the measured diameter is within 5 mm of 50 mm."""
+    def __call__(self, msgs, images=None):
+        tools = [m["text"] for m in msgs if m["text"].startswith("TOOL RESULT")]
+        if tools:
+            r = json.loads(tools[-1].split(": ", 1)[1])
+            if "longest_diameter_mm" in r and abs(r["longest_diameter_mm"] - 50) < 5:
+                return "CALL request_caliper_measurement()"
+            if "caliper_longest_diameter_mm" in r:
+                meas = json.loads(tools[-2].split(": ", 1)[1])
+                d = r["caliper_longest_diameter_mm"]
+                return "FINAL " + json.dumps(dict(volume_ml=meas["volume_ml"], longest_diameter_mm=d,
+                                                  t_stage="T3" if d > 50 else "T2", multifocal=False, side=meas["side"]))
+        return super().__call__(msgs, images)
+
+
+def test_caliper_tool_fixes_borderline_size_and_stays_faithful():
+    m = meas("q")
+    m.loc[m["mask"] == "expert", ["diameter_mm", "t_stage"]] = [53.0, "T3"]
+    m.loc[m["mask"] == "auto", ["diameter_mm", "t_stage"]] = [47.0, "T2"]
+    tb = B.Toolbox(m, 0.1, 10, allow_click=True, allow_caliper=True)
+    ep = B.run_episode(ScriptedCaliper(), "sys", tb)
+    assert tb.calipered and ep["final"]["t_stage"] == "T3"
+    run = dict(split="train_oof", cache_id="q", condition="tools", steps=ep["steps"], clicked=False, calipered=True,
+               final=json.dumps(ep["final"]), tools=json.dumps(tb.log), transcript="[]")
+    g = B.grade_runs(pd.DataFrame([run]), m)
+    assert g.t_ok.iloc[0] and g.faithful.iloc[0]
+    assert "error" in B.Toolbox(m, 0.1, 10, allow_click=True).call("request_caliper_measurement", "")
 
 
 def test_hallucinated_number_is_unfaithful():

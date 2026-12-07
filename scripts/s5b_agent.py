@@ -8,9 +8,11 @@ Question asked for every patient (same wording):
 Tools (their outputs are the S5a measurements of the corresponding mask: real computations, looked up at call time)
     segment_tumour()             -> automatic Version 1 mask: mask_id 'auto', QC risk, QC risk percentile
     measure(mask_id)             -> volume_ml, longest_diameter_mm, n_lesions, side
-    request_clinician_click()    -> the clinician clicks the tumour once; repaired mask_id 'click' (costs effort)
+    request_clinician_click()    -> one clinician click; Version 1 rescue mask (S5d v1_rescue) as mask_id 'click' (~5 s)
+    request_caliper_measurement() -> a radiologist measures the longest diameter (expert-mask diameter; ~30 s)
 Conditions
-    tools        segment + measure + request_clinician_click (the agent decides when to ask)
+    tools        segment + measure + click + caliper (the agent decides WHETHER and WHICH help to ask for)
+    tools_click  segment + measure + click only (Version 1-style help)
     tools_noclk  segment + measure only (fully automatic agent)
     tools_expert measure on the EXPERT mask only (upper bound: tests the agent's reasoning, not the masks)
     alone        no tools: three subtraction MIPs of the scan, answer from the image (VLM without grounding)
@@ -19,7 +21,8 @@ returned as the next user turn. Thinking off (empty reasoning block pre-filled),
 
 Graded against the expert-mask answers (S5a 'expert' rows): T-stage accuracy, side, multifocal, volume CCC,
 diameter MAE; faithfulness (numbers in FINAL equal the tool outputs); clicks requested. The agent's click decision is
-compared with the QC rule at the SAME number of clicks (S5a policy 'qc'), and T-stage reasoning errors are counted
+compared with the S5e rule (Version 1 QC picks who, router picks click vs caliper) at the SAME number of helped
+patients, and T-stage reasoning errors are counted
 (FINAL stage != AJCC rule applied to the agent's own diameter).
 
 Steps
@@ -60,8 +63,12 @@ SYSTEM_TOOLS = (
     "\"multifocal\": true|false, \"side\": \"image left|image right\"}}\n"
     "Use the AJCC size rule: T1 <= 20 mm, T2 > 20 and <= 50 mm, T3 > 50 mm; T0 if no tumour is found. "
     "Copy measured numbers exactly; never invent them.")
-CLICK_LINE = ("  request_clinician_click() -> a radiologist clicks the tumour once and the mask is repaired as 'click'. "
-              "This costs clinician time: use it only when the automatic mask is likely wrong.\n")
+CLICK_LINE = ("  request_clinician_click() -> a radiologist clicks the tumour once and the mask is repaired as 'click' "
+              "(about 5 seconds of clinician time). Useful when the automatic mask may be on the wrong region or empty.\n")
+CALIPER_LINE = ("  request_caliper_measurement() -> a radiologist measures the longest tumour diameter with a caliper "
+                "(about 30 seconds). Useful when the tumour is found but its size is uncertain or close to a T-stage "
+                "cut-off. It returns a diameter only (no mask, no volume).\n"
+                "Clinician time is limited: ask for help only when it is likely to change the answer.\n")
 SYSTEM_EXPERT = SYSTEM_TOOLS.replace("segment_tumour() -> automatic tumour mask 'auto' with its quality-control risk "
                                      "(0 = reliable, 1 = likely wrong)", "the reference tumour mask is 'expert'")
 SYSTEM_ALONE = ("You are a breast MRI radiologist. The three images are maximum intensity projections of the "
@@ -78,12 +85,12 @@ SIDE_NAME = {-1: "image left", 1: "image right", 0: "none"}
 # ----------------------------------------------------------------------------------------------
 class Toolbox:
     def __init__(self, meas_patient: pd.DataFrame, qc_risk: float, qc_pct: float, allow_click: bool,
-                 expert_only: bool = False):
+                 expert_only: bool = False, allow_caliper: bool = False):
         self.m = {r["mask"]: r for _, r in meas_patient.iterrows()}
         self.qc_risk, self.qc_pct = qc_risk, qc_pct
-        self.allow_click, self.expert_only = allow_click, expert_only
+        self.allow_click, self.expert_only, self.allow_caliper = allow_click, expert_only, allow_caliper
         self.available = {"expert"} if expert_only else set()
-        self.clicked = False
+        self.clicked = self.calipered = False
         self.log = []
 
     def call(self, name, arg):
@@ -93,6 +100,10 @@ class Toolbox:
         elif name == "request_clinician_click" and self.allow_click:
             self.clicked = True; self.available.add("click")
             out = dict(mask_id="click", note="mask repaired from one clinician click")
+        elif name == "request_caliper_measurement" and self.allow_caliper:
+            self.calipered = True
+            out = dict(caliper_longest_diameter_mm=round(float(self.m["expert"]["diameter_mm"]), 1),
+                       note="radiologist caliper measurement of the largest lesion")
         elif name == "measure":
             mid = (arg or "").strip().strip("'\"") or ("expert" if self.expert_only else "auto")
             if mid not in self.available:
@@ -187,6 +198,10 @@ class MedGemma:
 # ----------------------------------------------------------------------------------------------
 def load_inputs(a):
     m = pd.read_csv(Path(a.s5a).expanduser() / "measures.csv")
+    m = m[m["mask"] != "click"]
+    r = pd.read_csv(Path(a.s5d).expanduser() / "rescue_measures.csv")
+    r = r[r["mask"] == "v1_rescue"].drop(columns=["tool2"], errors="ignore").assign(mask="click")
+    m = pd.concat([m, r[m.columns]], ignore_index=True)
     qc = {}
     for split, f in (("train_oof", a.qc_train), ("val", a.qc_val)):
         r = pd.read_csv(Path(f).expanduser()).set_index("cache_id")
@@ -231,7 +246,8 @@ def step_run(a, out):
     f = out / f"runs_{a.condition}.csv"
     done = set(map(tuple, pd.read_csv(f)[["split", "cache_id"]].values)) if f.exists() else set()
     model = MedGemma(a.model, a.device, a.quant, a.prefill, a.max_new_tokens, a.max_soft_tokens)
-    system = dict(tools=SYSTEM_TOOLS.format(click_tool=CLICK_LINE), tools_noclk=SYSTEM_TOOLS.format(click_tool=""),
+    system = dict(tools=SYSTEM_TOOLS.format(click_tool=CLICK_LINE + CALIPER_LINE),
+                  tools_click=SYSTEM_TOOLS.format(click_tool=CLICK_LINE), tools_noclk=SYSTEM_TOOLS.format(click_tool=""),
                   tools_expert=SYSTEM_EXPERT.format(click_tool=""), alone=SYSTEM_ALONE)[a.condition]
     todo = [p for p in patients(m, a) if (p.split, p.cache_id) not in done]
     print(f"S5b run | condition {a.condition} | {len(todo)} patients to do", flush=True)
@@ -243,10 +259,12 @@ def step_run(a, out):
             ims = [Image.open(out / "render" / p.split / f"{p.cache_id}_{v}.png").convert("RGB") for v in range(3)]
             ep, tb = run_episode(model, system, None, ims), None
         else:
-            tb = Toolbox(mp, risk, pct, allow_click=(a.condition == "tools"), expert_only=(a.condition == "tools_expert"))
+            tb = Toolbox(mp, risk, pct, allow_click=(a.condition in ("tools", "tools_click")),
+                         expert_only=(a.condition == "tools_expert"), allow_caliper=(a.condition == "tools"))
             ep = run_episode(model, system, tb)
         row = dict(split=p.split, cache_id=p.cache_id, condition=a.condition, steps=ep["steps"],
-                   clicked=bool(tb.clicked) if tb else False, final=json.dumps(ep["final"]),
+                   clicked=bool(tb.clicked) if tb else False, calipered=bool(tb.calipered) if tb else False,
+                   final=json.dumps(ep["final"]),
                    tools=json.dumps(tb.log) if tb else "[]",
                    transcript=json.dumps([x["text"] for x in ep["transcript"][2:]])[:4000])
         pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
@@ -271,7 +289,7 @@ def grade_runs(runs, m):
         ex = e.loc[(r.split, r.cache_id)]
         if not isinstance(fin, dict):
             rows.append(dict(split=r.split, cache_id=r.cache_id, condition=r.condition, answered=False,
-                             clicked=bool(r.clicked))); continue
+                             clicked=bool(r.clicked), calipered=bool(getattr(r, "calipered", False)))); continue
         vol, diam = _num(fin.get("volume_ml")), _num(fin.get("longest_diameter_mm"))
         ts = str(fin.get("t_stage", "")).upper().strip()
         side = str(fin.get("side", "")).lower()
@@ -280,10 +298,13 @@ def grade_runs(runs, m):
         rule_ts = A.t_stage(diam, empty=not (diam > 0)) if np.isfinite(diam) else "?"
         tools = json.loads(r.tools) if isinstance(r.tools, str) else []
         meas = [t["out"] for t in tools if t["tool"] == "measure" and "volume_ml" in t["out"]]
-        faithful = (bool(meas) and np.isfinite(vol) and np.isfinite(diam) and
-                    abs(vol - meas[-1]["volume_ml"]) <= 0.01 + 1e-9 and abs(diam - meas[-1]["longest_diameter_mm"]) <= 0.1 + 1e-9)
+        cal = [t["out"]["caliper_longest_diameter_mm"] for t in tools if t["tool"] == "request_caliper_measurement"
+               and "caliper_longest_diameter_mm" in t["out"]]
+        diam_ok = bool(meas) and np.isfinite(diam) and (abs(diam - meas[-1]["longest_diameter_mm"]) <= 0.1 + 1e-9
+                                                        or any(abs(diam - c) <= 0.1 + 1e-9 for c in cal))
+        faithful = (bool(meas) and np.isfinite(vol) and abs(vol - meas[-1]["volume_ml"]) <= 0.01 + 1e-9 and diam_ok)
         rows.append(dict(split=r.split, cache_id=r.cache_id, condition=r.condition, answered=True,
-                         clicked=bool(r.clicked), t_ok=(ts == ex.t_stage), side_ok=(side_code == int(ex.side)),
+                         clicked=bool(r.clicked), calipered=bool(getattr(r, "calipered", False)), t_ok=(ts == ex.t_stage), side_ok=(side_code == int(ex.side)),
                          multi_ok=(mf == bool(ex.multifocal)), vol=vol, diam=diam, vol_true=ex.volume_ml,
                          diam_true=ex.diameter_mm, reasoning_error=(ts != rule_ts), faithful=faithful,
                          steps=r.steps))
@@ -300,28 +321,35 @@ def summarise_grades(g):
                         volume_ccc=A.ccc(y.vol.fillna(0), y.vol_true) if len(y) else np.nan,
                         diameter_mae_mm=float(np.nanmean(np.abs(y.diam - y.diam_true))) if len(y) else np.nan,
                         reasoning_errors=int(y.reasoning_error.sum()), faithful=float(y.faithful.mean()) if len(y) else np.nan,
-                        clicks=int(x.clicked.sum()), click_rate=float(x.clicked.mean()), mean_steps=float(y.steps.mean())))
+                        clicks=int(x.clicked.sum()), calipers=int(x.calipered.fillna(False).astype(bool).sum())
+                        if "calipered" in x else 0,
+                        clinician_min=float((5 * x.clicked.sum() + 30 * (x.calipered.fillna(False).astype(bool).sum()
+                                                                          if "calipered" in x else 0)) / 60),
+                        mean_steps=float(y.steps.mean())))
     return pd.DataFrame(out)
 
 
-def agent_vs_rule(g, m, qc_csvs):
-    """Agent's own click choices vs the QC rule with the SAME number of clicks (T-stage accuracy)."""
+def agent_vs_rule(g, m5a, mres, qc_csvs):
+    """Agent ('tools' condition) vs the S5e rule at the SAME number of helped patients N = clicks + calipers:
+    Version 1 QC picks the top N, the router picks click vs caliper; also all-click and all-caliper for the same N."""
+    import s5e_routing as R
     res = {}
     x = g[g.condition == "tools"]
     for split, f in qc_csvs.items():
         xs = x[x.split == split]
         if not len(xs):
             continue
-        ms = m[(m.split == split) & m.cache_id.isin(xs.cache_id)]
-        ct, e = A.correct_table(ms)
-        n = int(xs.clicked.sum())
-        order = A.qc_order(f, e.index)
-        rev = pd.Series(False, index=e.index); rev[order[:n]] = True
-        rule = A.policy(ct, e, rev).t_ok.mean()
-        own = pd.Series(xs.set_index("cache_id").clicked.reindex(e.index).fillna(False).astype(bool))
-        own_masks = A.policy(ct, e, own).t_ok.mean()
-        res[split] = dict(n=len(xs), clicks=n, agent_t_acc=float(xs.t_ok.fillna(False).mean()),
-                          agent_choice_with_exact_answers=float(own_masks), qc_rule_same_clicks=float(rule))
+        t = R.table(m5a[(m5a.split == split) & m5a.cache_id.isin(xs.cache_id)],
+                    mres[(mres.split == split) & mres.cache_id.isin(xs.cache_id)])
+        order = A.qc_order(f, t.index)
+        ncl, nca = int(xs.clicked.sum()), int(xs.calipered.fillna(False).astype(bool).sum())
+        n = ncl + nca
+        out = dict(n=len(xs), agent_clicks=ncl, agent_calipers=nca, agent_t_acc=float(xs.t_ok.fillna(False).mean()),
+                   agent_minutes=(5 * ncl + 30 * nca) / 60)
+        for pol in ("routed", "all_click", "all_caliper"):
+            ok, sec, _ = R.policy_vec(t, order, n, pol)
+            out[f"{pol}_t_acc"], out[f"{pol}_minutes"] = float(ok.mean()), float(sec.sum() / 60)
+        res[split] = out
     return res
 
 
@@ -334,19 +362,22 @@ def step_grade(a, out):
     g.to_csv(out / "grades_per_patient.csv", index=False)
     s = summarise_grades(g)
     s.to_csv(out / "grades.csv", index=False)
-    vr = agent_vs_rule(g, m, {"train_oof": a.qc_train, "val": a.qc_val})
+    m5a = pd.read_csv(Path(a.s5a).expanduser() / "measures.csv")
+    mres = pd.read_csv(Path(a.s5d).expanduser() / "rescue_measures.csv")
+    vr = agent_vs_rule(g, m5a, mres, {"train_oof": a.qc_train, "val": a.qc_val})
     (out / "agent_vs_rule.json").write_text(json.dumps(vr, indent=1))
     pd.set_option("display.width", 250)
     print(s.round(3).to_string(index=False))
-    print("\nagent click choice vs QC rule at the same number of clicks:", json.dumps(vr, indent=1))
+    print("\nagent vs S5e rule at the same number of helped patients:", json.dumps(vr, indent=1))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--step", required=True, choices=["render", "run", "grade"])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--condition", default="tools", choices=["tools", "tools_noclk", "tools_expert", "alone"])
+    ap.add_argument("--condition", default="tools", choices=["tools", "tools_click", "tools_noclk", "tools_expert", "alone"])
     ap.add_argument("--s5a", default=str(ROOT / "outputs" / "s5a_answers"))
+    ap.add_argument("--s5d", default=str(ROOT / "outputs" / "s5d_rescue"))
     ap.add_argument("--qc_train", default=str(ROOT / "outputs" / "s3n_qc" / "train_oof_review.csv"))
     ap.add_argument("--qc_val", default=str(ROOT / "outputs" / "s3n_qc" / "val_review.csv"))
     ap.add_argument("--cache_root", default="")
