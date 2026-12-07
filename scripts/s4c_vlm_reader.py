@@ -20,6 +20,10 @@ Frozen gate G (train OOF, all 1,080 patients, condition full), both needed to pr
     G2  image matters: CI lower bound of [Dice(agent_full) - Dice(agent_blank)] > 0
 Reported: val; QC-flagged 10% subset; best-option top-1 accuracy; rescued / new failures; median coverage.
 
+Model notes (MedGemma 2 card): transformers >= 5.15.0; thinking off; images before text; image token budget
+    per image set with --max_soft_tokens (default 560); 4-bit is for the pre-check only (card: quantised weights
+    may differ from BF16), paper numbers at BF16.
+
 Steps
     --step render   CPU: 3 MIPs per K>=2 patient -> <out>/render/<split>/<cid>_{0,1,2}.png + options.csv
     --step score    GPU: model probabilities -> <out>/scores.csv  (resumable; --limit N for a smoke run)
@@ -232,6 +236,10 @@ def step_score(a, out):
         kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
                                                        bnb_4bit_compute_dtype=torch.bfloat16)
     model = AutoModelForImageTextToText.from_pretrained(a.model, **kw).eval()
+    ip = getattr(proc, "image_processor", None)
+    if a.max_soft_tokens and ip is not None and hasattr(ip, "max_soft_tokens"):
+        ip.max_soft_tokens = a.max_soft_tokens                     # MedGemma 2 card: 70/140/280/560/1120 per image
+    print(f"image token budget per image: {getattr(ip, 'max_soft_tokens', 'n/a')}", flush=True)
     tok = proc.tokenizer
     ids = option_token_ids(tok, ["A", "1", "2", "3", "4", "5"])
     print(f"S4c score | model {a.model} ({a.quant}) on {a.device} | {len(opt)} patients x 2 conditions", flush=True)
@@ -247,7 +255,7 @@ def step_score(a, out):
                     {"role": "user", "content": [{"type": "image", "image": im} for im in ims] +
                                                 [{"type": "text", "text": r.prompt}]}]
             inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
-                                           return_tensors="pt").to(a.device)
+                                           return_tensors="pt", enable_thinking=False).to(a.device)
             with torch.no_grad():
                 logits = model(**inp).logits[0, -1].float()
             prob = torch.softmax(logits, -1)
@@ -406,6 +414,7 @@ def main(argv=None):
     ap.add_argument("--model", default="google/medgemma-2-E4B-it")
     ap.add_argument("--quant", default="4bit", choices=["4bit", "bf16"])
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--max_soft_tokens", type=int, default=560, choices=[70, 140, 280, 560, 1120])
     ap.add_argument("--limit", type=int, default=0, help="smoke run: first N patients per split")
     ap.add_argument("--redo", action="store_true")
     a = ap.parse_args(argv)
