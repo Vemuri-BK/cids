@@ -20,7 +20,7 @@ Frozen gate G (train OOF, all 1,080 patients, condition full), both needed to pr
     G2  image matters: CI lower bound of [Dice(agent_full) - Dice(agent_blank)] > 0
 Reported: val; QC-flagged 10% subset; best-option top-1 accuracy; rescued / new failures; median coverage.
 
-Model notes (MedGemma 2 card): transformers >= 5.15.0; thinking off; images before text; image token budget
+Model notes (MedGemma 2 card): transformers >= 5.15.0; thinking off (empty reasoning block pre-filled, --prefill); images before text; image token budget
     per image set with --max_soft_tokens (default 560); 4-bit is for the pre-check only (card: quantised weights
     may differ from BF16), paper numbers at BF16.
 
@@ -285,7 +285,7 @@ def step_score(a, out):
     tok = proc.tokenizer
     ids = option_token_ids(tok, ["A", "1", "2", "3", "4", "5"])
     print(f"S4c score | model {a.model} ({a.quant}) on {a.device} | {len(opt)} patients x 2 conditions", flush=True)
-    t0, n = time.time(), 0
+    t0, n, shown = time.time(), 0, False
     for r in opt.itertuples():
         for cond in ("full", "blank"):
             if (r.split, r.cache_id, cond) in done:
@@ -296,8 +296,12 @@ def step_score(a, out):
             msgs = [{"role": "system", "content": [{"type": "text", "text": SYSTEM}]},
                     {"role": "user", "content": [{"type": "image", "image": im} for im in ims] +
                                                 [{"type": "text", "text": r.prompt}]}]
-            inp = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=True, return_dict=True,
-                                           return_tensors="pt", enable_thinking=False).to(a.device)
+            text = proc.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+            if a.prefill and not text.endswith(a.prefill):
+                text += a.prefill                                          # empty thought block -> answer next
+            if not shown:
+                print("prompt ends with:", repr(text[-160:]), flush=True); shown = True
+            inp = proc(text=text, images=ims, return_tensors="pt").to(a.device)
             allowed = ["A"] + [str(k) for k in range(1, int(r.K) + 1)]
             with torch.no_grad():
                 g = model.generate(**inp, max_new_tokens=a.max_new_tokens, do_sample=False, output_logits=True,
@@ -461,7 +465,10 @@ def main(argv=None):
     ap.add_argument("--model", default="google/medgemma-2-E4B-it")
     ap.add_argument("--quant", default="4bit", choices=["4bit", "bf16"])
     ap.add_argument("--device", default="cuda:0")
-    ap.add_argument("--max_new_tokens", type=int, default=48)
+    ap.add_argument("--max_new_tokens", type=int, default=16)
+    ap.add_argument("--prefill", default="<|channel>thought\n<channel|>",
+                    help="appended to the model turn: an empty reasoning block so the next token is the answer; "
+                         "'' lets the model think (then raise --max_new_tokens to ~1024)")
     ap.add_argument("--max_soft_tokens", type=int, default=560, choices=[70, 140, 280, 560, 1120])
     ap.add_argument("--limit", type=int, default=0, help="smoke run: first N patients per split")
     ap.add_argument("--redo", action="store_true")
