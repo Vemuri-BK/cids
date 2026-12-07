@@ -16,8 +16,10 @@ Conditions
     tools_noclk  segment + measure only (fully automatic agent)
     tools_expert measure on the EXPERT mask only (upper bound: tests the agent's reasoning, not the masks)
     alone        no tools: three subtraction MIPs of the scan, answer from the image (VLM without grounding)
-Protocol: text tool calls. The model writes one line  CALL <tool>(<args>)  or  FINAL {json}; tool results are
-returned as the next user turn. Thinking off (empty reasoning block pre-filled), greedy, <= 6 steps.
+Protocol: constrained decoding. Each turn, MedGemma's log-probability of every VALID next action (CALL ... or FINAL)
+is computed and the most likely is taken; the action probabilities are logged. FINAL is generated after the prefix
+'FINAL {"volume_ml": ' and cut at the closing brace. Tool results return as the next user turn. Thinking off,
+greedy, <= 8 steps. (Free-text tool calling was tried first: the model wrote long plans and never reached FINAL.)
 
 Graded against the expert-mask answers (S5a 'expert' rows): T-stage accuracy, side, multifocal, volume CCC,
 diameter MAE; faithfulness (numbers in FINAL equal the tool outputs); clicks requested. The agent's click decision is
@@ -169,6 +171,49 @@ def run_episode(generate, system, toolbox=None, images=None):
     return dict(final=None, steps=MAX_STEPS, transcript=msgs)
 
 
+def valid_actions(tb):
+    """Valid next actions given what the agent has already done (no repeats, only known masks)."""
+    acts = []
+    done = {t["tool"] for t in tb.log}
+    measured = {str(t["out"].get("mask_id")) for t in tb.log if t["tool"] == "measure" and "volume_ml" in t["out"]}
+    if not tb.expert_only and "segment_tumour" not in done:
+        acts.append("CALL segment_tumour()")
+    for mid in sorted(tb.available - measured):
+        acts.append(f"CALL measure({mid})")
+    if tb.allow_click and not tb.clicked and "auto" in tb.available:
+        acts.append("CALL request_clinician_click()")
+    if tb.allow_caliper and not tb.calipered and measured:
+        acts.append("CALL request_caliper_measurement()")
+    if measured:
+        acts.append("FINAL")
+    return acts
+
+
+def run_episode_constrained(model, system, tb, max_steps=MAX_STEPS):
+    """Constrained decoding: each turn the model's log-probability of every VALID action is computed and the most
+    likely is taken (the model still decides; it cannot ramble or call an impossible tool). FINAL is then generated
+    after the prefix 'FINAL {' and stops at the closing brace. Action probabilities are logged."""
+    msgs = [dict(role="system", text=system), dict(role="user", text=QUESTION)]
+    for step in range(max_steps):
+        acts = valid_actions(tb)
+        lp = np.asarray(model.score(msgs, acts), float)
+        p = np.exp(lp - lp.max()); p /= p.sum()
+        choice = acts[int(np.argmax(lp))]
+        tb.log.append(dict(tool="_decision", arg="", out={a: round(float(q), 4) for a, q in zip(acts, p)}))
+        if choice == "FINAL":
+            body = model.complete(msgs, 'FINAL {"volume_ml": ', max_new=90, stop="}")
+            body = body[:body.index("}") + 1] if "}" in body else body
+            text = 'FINAL {"volume_ml": ' + body
+            msgs.append(dict(role="assistant", text=text))
+            kind, val = parse_turn(text if text.rstrip().endswith("}") else text + "}")
+            return dict(final=val if kind == "final" else None, steps=step + 1, transcript=msgs)
+        msgs.append(dict(role="assistant", text=choice))
+        name, arg = CALL_RE.search(choice).groups()
+        res = tb.call(name.lower(), arg)
+        msgs.append(dict(role="user", text=f"TOOL RESULT {name}: {json.dumps(res)}"))
+    return dict(final=None, steps=max_steps, transcript=msgs)
+
+
 # ----------------------------------------------------------------------------------------------
 # model wrapper
 # ----------------------------------------------------------------------------------------------
@@ -187,6 +232,46 @@ class MedGemma:
         ip = getattr(self.proc, "image_processor", None)
         if ip is not None and hasattr(ip, "max_soft_tokens"):
             ip.max_soft_tokens = max_soft_tokens
+
+    def _prompt(self, msgs, images=None):
+        chat = []
+        for i, m in enumerate(msgs):
+            content = [dict(type="text", text=m["text"])]
+            if images and m["role"] == "user" and i == 1:
+                content = [dict(type="image", image=im) for im in images] + content
+            chat.append(dict(role=m["role"], content=content))
+        text = self.proc.apply_chat_template(chat, add_generation_prompt=True, tokenize=False, enable_thinking=False)
+        return text + self.prefill
+
+    def score(self, msgs, candidates):
+        """Sum of log-probabilities of each candidate continuation (text only). One forward pass per candidate,
+        keeping only the logits of the candidate's own positions (the 262k-word vocabulary makes full logits big)."""
+        torch, tok = self.torch, self.proc.tokenizer
+        prompt = self._prompt(msgs)
+        n0 = len(tok(prompt, add_special_tokens=False).input_ids)
+        out = []
+        for c in candidates:
+            x = tok(prompt + c, add_special_tokens=False).input_ids
+            k = len(x) - n0                                   # candidate tokens
+            ids = torch.tensor([x], device=self.device)
+            with torch.no_grad():
+                try:
+                    lg = self.model(input_ids=ids, logits_to_keep=k + 1).logits[0]
+                except TypeError:
+                    lg = self.model(input_ids=ids).logits[0, -(k + 1):]
+            lp = torch.log_softmax(lg[:-1].float(), -1)          # positions predicting the k candidate tokens
+            tgt = torch.tensor(x[n0:], device=lp.device)
+            out.append(float(lp.gather(1, tgt[:, None]).sum()))
+        return out
+
+    def complete(self, msgs, prefix, max_new=90, stop="}", images=None):
+        """Greedy continuation of the assistant turn after `prefix`, cut at the first `stop` (inclusive)."""
+        text = self._prompt(msgs, images) + prefix
+        inp = self.proc(text=text, images=images if images else None, return_tensors="pt").to(self.device)
+        with self.torch.no_grad():
+            g = self.model.generate(**inp, max_new_tokens=max_new, do_sample=False)
+        out = self.proc.tokenizer.decode(g[0, inp["input_ids"].shape[1]:], skip_special_tokens=True)
+        return out[:out.index(stop) + 1] if stop in out else out
 
     def __call__(self, msgs, images=None):
         chat = []
@@ -267,11 +352,17 @@ def step_run(a, out):
         risk, pct = qc[p.split][0].get(p.cache_id, 0.0), qc[p.split][1].get(p.cache_id, 0.0)
         if a.condition == "alone":
             ims = [Image.open(out / "render" / p.split / f"{p.cache_id}_{v}.png").convert("RGB") for v in range(3)]
-            ep, tb = run_episode(model, system, None, ims), None
+            msgs = [dict(role="system", text=system), dict(role="user", text=QUESTION)]
+            body = model.complete(msgs, 'FINAL {"volume_ml": ', max_new=90, stop="}", images=ims)
+            body = body[:body.index("}") + 1] if "}" in body else body
+            text = 'FINAL {"volume_ml": ' + body
+            kind, val = parse_turn(text if text.rstrip().endswith("}") else text + "}")
+            ep, tb = dict(final=val if kind == "final" else None, steps=1,
+                          transcript=msgs + [dict(role="assistant", text=text)]), None
         else:
             tb = Toolbox(mp, risk, pct, allow_click=(a.condition in ("tools", "tools_click")),
                          expert_only=(a.condition == "tools_expert"), allow_caliper=(a.condition == "tools"))
-            ep = run_episode(model, system, tb)
+            ep = run_episode_constrained(model, system, tb)
         row = dict(split=p.split, cache_id=p.cache_id, condition=a.condition, steps=ep["steps"],
                    clicked=bool(tb.clicked) if tb else False, calipered=bool(tb.calipered) if tb else False,
                    final=json.dumps(ep["final"]),
@@ -330,8 +421,8 @@ def summarise_grades(g):
     for (split, cond), x in g.groupby(["split", "condition"]):
         y = x[x.answered]
         out.append(dict(split=split, condition=cond, n=len(x), answered=float(x.answered.mean()),
-                        t_stage_acc=float(x.t_ok.fillna(False).mean()), side_acc=float(x.side_ok.fillna(False).mean()),
-                        multifocal_acc=float(x.multi_ok.fillna(False).mean()),
+                        t_stage_acc=float(x.t_ok.astype(float).fillna(0).mean()), side_acc=float(x.side_ok.astype(float).fillna(0).mean()),
+                        multifocal_acc=float(x.multi_ok.astype(float).fillna(0).mean()),
                         volume_ccc=A.ccc(y.vol.fillna(0), y.vol_true) if len(y) else np.nan,
                         diameter_mae_mm=float(np.nanmean(np.abs(y.diam - y.diam_true))) if len(y) else np.nan,
                         reasoning_errors=int(y.reasoning_error.sum()), faithful=float(y.faithful.mean()) if len(y) else np.nan,
@@ -358,7 +449,7 @@ def agent_vs_rule(g, m5a, mres, qc_csvs):
         order = A.qc_order(f, t.index)
         ncl, nca = int(xs.clicked.sum()), int(xs.calipered.fillna(False).astype(bool).sum())
         n = ncl + nca
-        out = dict(n=len(xs), agent_clicks=ncl, agent_calipers=nca, agent_t_acc=float(xs.t_ok.fillna(False).mean()),
+        out = dict(n=len(xs), agent_clicks=ncl, agent_calipers=nca, agent_t_acc=float(xs.t_ok.astype(float).fillna(0).mean()),
                    agent_minutes=(5 * ncl + 30 * nca) / 60)
         for pol in ("routed", "all_click", "all_caliper"):
             ok, sec, _ = R.policy_vec(t, order, n, pol)

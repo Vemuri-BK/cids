@@ -139,3 +139,64 @@ def test_keyword_argument_and_last_call_and_unanswered_grading():
                final=json.dumps(None), tools="[]", transcript="[]")
     s = B.summarise_grades(B.grade_runs(pd.DataFrame([run]), m))
     assert s.answered.iloc[0] == 0.0 and s.t_stage_acc.iloc[0] == 0.0
+
+
+class FakeConstrained:
+    """Scores valid actions: segment -> measure(auto) -> click if qc_risk > 0.5 -> measure(click) -> caliper if the
+    measured diameter is within 5 mm of 50 -> FINAL with the last numbers."""
+    def score(self, msgs, acts):
+        res = [json.loads(m["text"].split(": ", 1)[1]) for m in msgs if m["text"].startswith("TOOL RESULT")]
+        want = "FINAL"
+        if not res:
+            want = "CALL segment_tumour()"
+        elif "qc_risk" in res[-1]:
+            want = "CALL measure(auto)"
+        elif res[-1].get("mask_id") == "click" and "volume_ml" not in res[-1]:
+            want = "CALL measure(click)"
+        elif "longest_diameter_mm" in res[-1]:
+            risk = next(r["qc_risk"] for r in res if "qc_risk" in r)
+            if risk > 0.5 and "CALL request_clinician_click()" in acts:
+                want = "CALL request_clinician_click()"
+            elif abs(res[-1]["longest_diameter_mm"] - 50) < 5 and "CALL request_caliper_measurement()" in acts:
+                want = "CALL request_caliper_measurement()"
+        return [0.0 if a == want else -5.0 for a in acts]
+
+    def complete(self, msgs, prefix, max_new=90, stop="}", images=None):
+        res = [json.loads(m["text"].split(": ", 1)[1]) for m in msgs if m["text"].startswith("TOOL RESULT")]
+        meas = [r for r in res if "volume_ml" in r][-1]
+        cal = [r["caliper_longest_diameter_mm"] for r in res if "caliper_longest_diameter_mm" in r]
+        d = cal[-1] if cal else meas["longest_diameter_mm"]
+        st = "T1" if d <= 20 else ("T2" if d <= 50 else "T3")
+        return (f'{meas["volume_ml"]}, "longest_diameter_mm": {d}, "t_stage": "{st}", "multifocal": false, '
+                f'"side": "{meas["side"]}"}} trailing text')
+
+
+def test_constrained_episode_click_and_caliper_paths():
+    m = meas("z", auto_ok=False)                                       # auto empty -> needs a click
+    tb = B.Toolbox(m, 0.9, 95, allow_click=True, allow_caliper=True)
+    ep = B.run_episode_constrained(FakeConstrained(), "sys", tb)
+    assert tb.clicked and ep["final"]["t_stage"] == "T2" and ep["final"]["longest_diameter_mm"] == 24.0
+    dec = [t for t in tb.log if t["tool"] == "_decision"]
+    assert dec and abs(sum(dec[0]["out"].values()) - 1) < 1e-6         # action probabilities logged
+
+    m2 = meas("y")
+    m2.loc[m2["mask"] == "expert", ["diameter_mm", "t_stage"]] = [53.0, "T3"]
+    m2.loc[m2["mask"] == "auto", ["diameter_mm", "t_stage"]] = [48.0, "T2"]
+    tb2 = B.Toolbox(m2, 0.1, 10, allow_click=True, allow_caliper=True)
+    ep2 = B.run_episode_constrained(FakeConstrained(), "sys", tb2)
+    assert tb2.calipered and not tb2.clicked and ep2["final"]["t_stage"] == "T3"
+    run = dict(split="train_oof", cache_id="y", condition="tools", steps=ep2["steps"], clicked=False, calipered=True,
+               final=json.dumps(ep2["final"]), tools=json.dumps(tb2.log), transcript="[]")
+    g = B.grade_runs(pd.DataFrame([run]), m2)
+    assert g.t_ok.iloc[0] and g.faithful.iloc[0]
+
+
+def test_valid_actions_never_offer_impossible_moves():
+    tb = B.Toolbox(meas("v"), 0.1, 10, allow_click=False, allow_caliper=False)
+    assert B.valid_actions(tb) == ["CALL segment_tumour()"]
+    tb.call("segment_tumour", "")
+    assert B.valid_actions(tb) == ["CALL measure(auto)"]
+    tb.call("measure", "auto")
+    assert B.valid_actions(tb) == ["FINAL"]
+    tbe = B.Toolbox(meas("v"), 0.1, 10, allow_click=False, expert_only=True)
+    assert B.valid_actions(tbe) == ["CALL measure(expert)"]
