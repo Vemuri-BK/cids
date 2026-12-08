@@ -200,3 +200,27 @@ def test_valid_actions_never_offer_impossible_moves():
     assert B.valid_actions(tb) == ["FINAL"]
     tbe = B.Toolbox(meas("v"), 0.1, 10, allow_click=False, expert_only=True)
     assert B.valid_actions(tbe) == ["CALL measure(expert)"]
+
+
+def test_ranker_analysis_uses_logged_probabilities(tmp_path):
+    """Agent P(help) high exactly for the patients whose automatic stage is wrong -> ranker beats a useless QC."""
+    rows_m, runs, qc = [], [], []
+    for i in range(200):
+        cid = f"r{i:03d}"
+        bad = i < 20
+        m = meas(cid, auto_ok=not bad)
+        rows_m.append(m)
+        ph = 0.6 if bad else 0.01
+        log = [dict(tool="_decision", arg="", out={"CALL segment_tumour()": 1.0}),
+               dict(tool="_decision", arg="", out={"CALL request_clinician_click()": ph, "CALL request_caliper_measurement()": 0.0,
+                                                   "FINAL": 1 - ph})]
+        runs.append(dict(split="train_oof", cache_id=cid, condition="tools", steps=3, clicked=False, calipered=False,
+                         final="null", tools=json.dumps(log), transcript="[]"))
+        qc.append(dict(cache_id=cid, risk_baseline=np.random.default_rng(i).random(), is_empty=0))
+    m = pd.concat(rows_m)
+    f = tmp_path / "qc.csv"; pd.DataFrame(qc).to_csv(f, index=False)
+    res, cur = B.ranker_analysis(pd.DataFrame(runs), m[m["mask"] != "click"],
+                                 m[m["mask"] == "click"].assign(mask="v1_rescue"), {"train_oof": f}, dict(n=200, seed=0))
+    r = res["train_oof"]
+    assert r["auc_wrong_stage"]["agent_p_help"] == 1.0 and r["at10"]["agent_ranked"] == 1.0
+    assert r["at10"]["diff"] > 0 and r["agent_prefers_caliper"] == 0.0

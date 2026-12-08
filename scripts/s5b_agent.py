@@ -79,6 +79,10 @@ CALIPER_LINE = ("  request_caliper_measurement() -> a radiologist measures the l
                 "(about 30 seconds). Useful when the tumour is found but its size is uncertain or close to a T-stage "
                 "cut-off. It returns a diameter only (no mask, no volume).\n"
                 "Clinician time is limited: ask for help only when it is likely to change the answer.\n")
+INFORMED_LINES = ("Context: qc_risk is the estimated probability that the automatic mask is wrong; above about 0.5 the mask "
+                  "is often wrong (wrong region or missed tumour). Automatic diameters are typically within about +-10 mm "
+                  "of a radiologist's measurement, so a diameter within about 10 mm of 20 or 50 mm can change the T-stage. "
+                  "Clinician help is available for roughly 10% of patients.\n")
 SYSTEM_EXPERT = SYSTEM_TOOLS.replace("segment_tumour() -> automatic tumour mask 'auto' with its quality-control risk "
                                      "(0 = reliable, 1 = likely wrong)", "the reference tumour mask is 'expert'")
 SYSTEM_ALONE = ("You are a breast MRI radiologist. The three images are maximum intensity projections of the "
@@ -342,6 +346,7 @@ def step_run(a, out):
     done = set(map(tuple, pd.read_csv(f)[["split", "cache_id"]].values)) if f.exists() else set()
     model = MedGemma(a.model, a.device, a.quant, a.prefill, a.max_new_tokens, a.max_soft_tokens)
     system = dict(tools=SYSTEM_TOOLS.format(click_tool=CLICK_LINE + CALIPER_LINE),
+                  tools_informed=SYSTEM_TOOLS.format(click_tool=CLICK_LINE + CALIPER_LINE + INFORMED_LINES),
                   tools_click=SYSTEM_TOOLS.format(click_tool=CLICK_LINE), tools_noclk=SYSTEM_TOOLS.format(click_tool=""),
                   tools_expert=SYSTEM_EXPERT.format(click_tool=""), alone=SYSTEM_ALONE)[a.condition]
     todo = [p for p in patients(m, a) if (p.split, p.cache_id) not in done]
@@ -360,8 +365,9 @@ def step_run(a, out):
             ep, tb = dict(final=val if kind == "final" else None, steps=1,
                           transcript=msgs + [dict(role="assistant", text=text)]), None
         else:
-            tb = Toolbox(mp, risk, pct, allow_click=(a.condition in ("tools", "tools_click")),
-                         expert_only=(a.condition == "tools_expert"), allow_caliper=(a.condition == "tools"))
+            tb = Toolbox(mp, risk, pct, allow_click=(a.condition in ("tools", "tools_informed", "tools_click")),
+                         expert_only=(a.condition == "tools_expert"),
+                         allow_caliper=(a.condition in ("tools", "tools_informed")))
             ep = run_episode_constrained(model, system, tb)
         row = dict(split=p.split, cache_id=p.cache_id, condition=a.condition, steps=ep["steps"],
                    clicked=bool(tb.clicked) if tb else False, calipered=bool(tb.calipered) if tb else False,
@@ -460,6 +466,89 @@ def agent_vs_rule(g, m5a, mres, qc_csvs):
     return res
 
 
+RANK_RULE = dict(
+    idea="agent as ranker: help the patients with the highest P(help) = P(click) + P(caliper) at the agent's first "
+         "decision where FINAL was available; help type = the agent's preferred one (click if P(click) >= P(caliper))",
+    compare="Version 1 QC ranking + S5e router at the same number of helped patients, and at equal clinician minutes",
+    claim="R_rank (reported with CI): at 10%, agent-ranked T-stage accuracy >= QC-routed - 0.005",
+    auc="AUC of P(help) and of QC risk for 'automatic T-stage wrong' (patient bootstrap CI of the difference)",
+    bootstrap=dict(n=5000, seed=0))
+
+
+def decision_probs(runs):
+    """Per patient: P(click), P(caliper), P(FINAL) at the first decision where FINAL was offered."""
+    rows = []
+    for r in runs.itertuples(index=False):
+        log = json.loads(r.tools) if isinstance(r.tools, str) else []
+        d = next((t["out"] for t in log if t["tool"] == "_decision" and "FINAL" in t["out"]), None)
+        if d is None:
+            continue
+        pc = d.get("CALL request_clinician_click()", 0.0); pk = d.get("CALL request_caliper_measurement()", 0.0)
+        rows.append(dict(split=r.split, cache_id=r.cache_id, p_click=pc, p_caliper=pk, p_final=d.get("FINAL", 0.0),
+                         p_help=pc + pk))
+    return pd.DataFrame(rows)
+
+
+def _auc(score, y):
+    from sklearn.metrics import roc_auc_score
+    y = np.asarray(y, int)
+    return float(roc_auc_score(y, score)) if 0 < y.sum() < len(y) else np.nan
+
+
+def ranker_analysis(runs, m5a, mres, qc_csvs, B=RANK_RULE["bootstrap"]):
+    import s5e_routing as R
+    dp = decision_probs(runs)
+    res, curves = {}, []
+    for split, f in qc_csvs.items():
+        d = dp[dp.split == split].set_index("cache_id")
+        if not len(d):
+            continue
+        t = R.table(m5a[(m5a.split == split) & m5a.cache_id.isin(d.index)],
+                    mres[(mres.split == split) & mres.cache_id.isin(d.index)])
+        d = d.reindex(t.index)
+        agent_order = d.p_help.sort_values(ascending=False, kind="mergesort").index
+        qc_order = A.qc_order(f, t.index)
+        agent_type = np.where(d.p_click.to_numpy() >= d.p_caliper.to_numpy(), "click", "caliper")
+
+        def agent_vec(n):
+            rev = pd.Series(False, index=t.index); rev[agent_order[:n]] = True
+            r_ = rev.to_numpy()
+            act = np.where(r_, agent_type, "none")
+            ok = np.where(act == "click", t.ok_click, np.where(act == "caliper", True, t.ok_auto)).astype(float)
+            sec = np.where(act == "click", R.COST["click"], np.where(act == "caliper", R.COST["caliper"], 0.0))
+            return ok, sec
+
+        for b in A.BUDGETS:
+            n = int(np.ceil(b * len(t)))
+            ok_a, sec_a = agent_vec(n)
+            ok_q, sec_q, _ = R.policy_vec(t, qc_order, n, "routed")
+            curves += [dict(split=split, policy="agent_ranked", budget=b, t_stage_acc=ok_a.mean(), minutes=sec_a.sum() / 60),
+                       dict(split=split, policy="qc_routed", budget=b, t_stage_acc=ok_q.mean(), minutes=sec_q.sum() / 60)]
+        n10 = int(np.ceil(0.10 * len(t)))
+        ok_a, sec_a = agent_vec(n10)
+        ok_q, sec_q, _ = R.policy_vec(t, qc_order, n10, "routed")
+        rng = np.random.default_rng(B["seed"])
+        idx = rng.integers(0, len(t), (B["n"], len(t)))
+        dd = ok_a - ok_q
+        bs = dd[idx].mean(1)
+        wrong = ~t.ok_auto.to_numpy()
+        qc_risk = pd.read_csv(Path(f).expanduser()).set_index("cache_id").risk_baseline.reindex(t.index).to_numpy(float)
+        ph = d.p_help.to_numpy(float)
+        aucs = [(_auc(ph[i], wrong[i]) - _auc(qc_risk[i], wrong[i])) for i in idx[:1000]]
+        res[split] = dict(
+            n=len(t), median_p_help=float(np.median(ph)), max_p_help=float(np.max(ph)),
+            agent_prefers_caliper=float((agent_type == "caliper").mean()),
+            at10=dict(agent_ranked=float(ok_a.mean()), agent_minutes=float(sec_a.sum() / 60),
+                      qc_routed=float(ok_q.mean()), qc_minutes=float(sec_q.sum() / 60),
+                      diff=float(dd.mean()), ci95=[float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5))],
+                      R_rank_holds=bool(dd.mean() >= -0.005),
+                      agent_ranked_equal_minutes_qc_routed=R.acc_at_minutes(R.minutes_curve(t, qc_order, "routed"),
+                                                                            float(sec_a.sum() / 60))),
+            auc_wrong_stage=dict(agent_p_help=_auc(ph, wrong), qc_risk=_auc(qc_risk, wrong),
+                                 diff_ci95=[float(np.nanpercentile(aucs, 2.5)), float(np.nanpercentile(aucs, 97.5))]))
+    return res, pd.DataFrame(curves)
+
+
 def step_grade(a, out):
     m, _ = load_inputs(a)
     runs = [pd.read_csv(f) for f in sorted(out.glob("runs_*.csv"))]
@@ -473,16 +562,29 @@ def step_grade(a, out):
     mres = pd.read_csv(Path(a.s5d).expanduser() / "rescue_measures.csv")
     vr = agent_vs_rule(g, m5a, mres, {"train_oof": a.qc_train, "val": a.qc_val})
     (out / "agent_vs_rule.json").write_text(json.dumps(vr, indent=1))
+    rk_runs = pd.concat(runs)
+    rk_runs = rk_runs[rk_runs.condition.isin(["tools", "tools_informed"])]
+    rk = {}
+    if len(rk_runs):
+        if not (out / "ranker_rule.json").exists():
+            (out / "ranker_rule.json").write_text(json.dumps(RANK_RULE, indent=1))
+        for cond, x in rk_runs.groupby("condition"):
+            r_, cur = ranker_analysis(x, m5a, mres, {"train_oof": a.qc_train, "val": a.qc_val})
+            rk[cond] = r_
+            cur.to_csv(out / f"ranker_curves_{cond}.csv", index=False)
+        (out / "ranker.json").write_text(json.dumps(rk, indent=1, default=float))
     pd.set_option("display.width", 250)
     print(s.round(3).to_string(index=False))
     print("\nagent vs S5e rule at the same number of helped patients:", json.dumps(vr, indent=1))
+    if rk:
+        print("\nAGENT AS RANKER (help the patients with the highest P(help)):", json.dumps(rk, indent=1, default=float))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--step", required=True, choices=["render", "run", "grade"])
     ap.add_argument("--out", required=True)
-    ap.add_argument("--condition", default="tools", choices=["tools", "tools_click", "tools_noclk", "tools_expert", "alone"])
+    ap.add_argument("--condition", default="tools", choices=["tools", "tools_informed", "tools_click", "tools_noclk", "tools_expert", "alone"])
     ap.add_argument("--s5a", default=str(ROOT / "outputs" / "s5a_answers"))
     ap.add_argument("--s5d", default=str(ROOT / "outputs" / "s5d_rescue"))
     ap.add_argument("--qc_train", default=str(ROOT / "outputs" / "s3n_qc" / "train_oof_review.csv"))
