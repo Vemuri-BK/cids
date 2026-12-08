@@ -66,8 +66,9 @@ def save(path, gray, overlays=(), box=None, points=(), lines=(), size=2.2, title
     for (y, x), c in points:
         ax.plot([x], [y], marker="+", ms=11, mew=2.2, color=c)
     for p, q, c, txt in lines:
-        ax.plot([p[1], q[1]], [p[0], q[0]], color=c, lw=1.6)
-        ax.plot([p[1], q[1]], [p[0], q[0]], "o", color=c, ms=3)
+        if tuple(p) != tuple(q):
+            ax.plot([p[1], q[1]], [p[0], q[0]], color=c, lw=1.6)
+            ax.plot([p[1], q[1]], [p[0], q[0]], "o", color=c, ms=3)
         if txt:
             ax.text(3, gray.shape[0] - 3, txt, color=c, fontsize=8, fontweight="bold", va="bottom",
                     bbox=dict(facecolor="black", alpha=0.6, pad=1.5, lw=0))
@@ -150,9 +151,9 @@ def main(argv=None):
             break
     auto = np.isin(lab, kept)
     k = int(np.argwhere(gt)[:, ax].mean())
-    names = ["pre", "post1", "sub"]
-    for i, n in enumerate(names[:img.shape[0]]):
-        save(out / f"G_{n}.png", norm(view(img[i], ax, k)))
+    chans = dict(pre=img[0], post1=img[1], sub=img[2] if img.shape[0] > 2 else img[1] - img[0])
+    for n, v in chans.items():
+        save(out / f"G_{n}.png", norm(view(v, ax, k)))
     sub = norm(view(img[-1], ax, k))
     save(out / "G_prob.png", sub, [(view(prob, ax, k), None, "heat")])
     mip = norm(view(img[-1], ax))
@@ -203,7 +204,7 @@ def main(argv=None):
         p1, p2_, d = feret_points(comp)
         st = A.t_stage(d)
         save(out / f"C_{tag}.png", mip, [(view(comp, ax), col, "solid")], box=box,
-             lines=[(proj(p1), proj(p2_), col, f"{d:.0f} mm -> {st}")])
+             lines=[(proj(p1), proj(p1), col, f"{d:.0f} mm -> {st}")])    # label only: the 3D diameter is not in-plane
         info["C"] = {**info.get("C", {}), "cache_id": C, f"{tag}_diameter_mm": d, f"{tag}_stage": st}
     (out / "cases.json").write_text(json.dumps(info, indent=1, default=float))
     print(json.dumps(info, indent=1, default=float))
