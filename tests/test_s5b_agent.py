@@ -216,7 +216,7 @@ def test_ranker_analysis_uses_logged_probabilities(tmp_path):
                                                    "FINAL": 1 - ph})]
         runs.append(dict(split="train_oof", cache_id=cid, condition="tools", steps=3, clicked=False, calipered=False,
                          final="null", tools=json.dumps(log), transcript="[]"))
-        qc.append(dict(cache_id=cid, risk_baseline=np.random.default_rng(i).random(), is_empty=0))
+        qc.append(dict(cache_id=cid, risk_baseline=(np.inf if i == 5 else np.random.default_rng(i).random()), is_empty=0))
     m = pd.concat(rows_m)
     f = tmp_path / "qc.csv"; pd.DataFrame(qc).to_csv(f, index=False)
     res, cur = B.ranker_analysis(pd.DataFrame(runs), m[m["mask"] != "click"],

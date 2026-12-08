@@ -533,7 +533,8 @@ def ranker_analysis(runs, m5a, mres, qc_csvs, B=RANK_RULE["bootstrap"]):
         bs = dd[idx].mean(1)
         wrong = ~t.ok_auto.to_numpy()
         qc_risk = pd.read_csv(Path(f).expanduser()).set_index("cache_id").risk_baseline.reindex(t.index).to_numpy(float)
-        ph = d.p_help.to_numpy(float)
+        qc_risk = np.nan_to_num(qc_risk, nan=0.0, posinf=1e6, neginf=-1e6)     # empty masks are stored as +inf
+        ph = np.nan_to_num(d.p_help.to_numpy(float), nan=0.0)
         aucs = [(_auc(ph[i], wrong[i]) - _auc(qc_risk[i], wrong[i])) for i in idx[:1000]]
         res[split] = dict(
             n=len(t), median_p_help=float(np.median(ph)), max_p_help=float(np.max(ph)),
