@@ -440,12 +440,12 @@ def summarise_grades(g):
     return pd.DataFrame(out)
 
 
-def agent_vs_rule(g, m5a, mres, qc_csvs):
+def agent_vs_rule(g, m5a, mres, qc_csvs, condition="tools"):
     """Agent ('tools' condition) vs the S5e rule at the SAME number of helped patients N = clicks + calipers:
     Version 1 QC picks the top N, the router picks click vs caliper; also all-click and all-caliper for the same N."""
     import s5e_routing as R
     res = {}
-    x = g[g.condition == "tools"]
+    x = g[g.condition == condition]
     for split, f in qc_csvs.items():
         xs = x[x.split == split]
         if not len(xs):
@@ -561,7 +561,8 @@ def step_grade(a, out):
     s.to_csv(out / "grades.csv", index=False)
     m5a = pd.read_csv(Path(a.s5a).expanduser() / "measures.csv")
     mres = pd.read_csv(Path(a.s5d).expanduser() / "rescue_measures.csv")
-    vr = agent_vs_rule(g, m5a, mres, {"train_oof": a.qc_train, "val": a.qc_val})
+    vr = {c: agent_vs_rule(g, m5a, mres, {"train_oof": a.qc_train, "val": a.qc_val}, condition=c)
+          for c in ("tools", "tools_informed") if c in set(g.condition)}
     (out / "agent_vs_rule.json").write_text(json.dumps(vr, indent=1))
     rk_runs = pd.concat(runs)
     rk_runs = rk_runs[rk_runs.condition.isin(["tools", "tools_informed"])]
