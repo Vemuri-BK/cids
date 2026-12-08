@@ -15,7 +15,9 @@ Modes
                outer folds = S3k folds.csv; for fold k the adapter trains on the other four folds and scores fold k;
                val is scored by an adapter trained on all train patients. 'none' examples are down-sampled to the
                number of help examples (seeded). r=16, alpha=32, dropout 0.05, language-model attention projections, lr 1e-4,
-               1 epoch, gradient accumulation 8 (fixed before training; no tuning on held-out folds).
+               1 epoch, gradient accumulation 8, loss = SUM of target-token NLL (fixed before training; no tuning on held-out
+               folds). (v1 used the token MEAN, which biased training towards the short 'FINAL' answer: smoke test
+               collapsed to 'never ask'.)
 """
 from __future__ import annotations
 
@@ -143,15 +145,24 @@ def train_adapter(base_kwargs, rows, out_dir, a):
             p_ids = tok(prompt, add_special_tokens=False).input_ids
             ids = tok(prompt + TARGET[r.label], add_special_tokens=False).input_ids
             x = torch.tensor([ids], device=mg.device)
-            labels = torch.full_like(x, -100); labels[0, len(p_ids):] = x[0, len(p_ids):]
-            loss = mg.model(input_ids=x, labels=labels, token_type_ids=torch.zeros_like(x),   # text only: no image tokens
-                            use_cache=False).loss / LORA["accum"]
+            k_t = len(ids) - len(p_ids)                                   # target tokens
+            # loss = SUM of the target tokens' negative log-likelihood (not the mean): every example's decision weighs
+            # the same whatever the length of its answer ('FINAL' ~1-2 tokens vs 'CALL request_...()' ~8), and it
+            # matches inference, which scores each choice by the SUM of its log-probabilities
+            try:
+                lg = mg.model(input_ids=x, token_type_ids=torch.zeros_like(x), use_cache=False,
+                              logits_to_keep=k_t + 1).logits[0]
+            except TypeError:
+                lg = mg.model(input_ids=x, token_type_ids=torch.zeros_like(x), use_cache=False).logits[0, -(k_t + 1):]
+            lp = torch.log_softmax(lg[:-1].float(), -1)
+            tgt = x[0, len(p_ids):]
+            loss = -lp.gather(1, tgt[:, None]).sum() / LORA["accum"]
             loss.backward()
-            run += float(loss) * LORA["accum"]
+            run += loss.item() * LORA["accum"]
             if (i + 1) % LORA["accum"] == 0:
                 opt.step(); opt.zero_grad(); step += 1
                 if step % 25 == 0:
-                    print(f"  epoch {ep} step {step}: loss {run / (25 * LORA['accum']):.4f} "
+                    print(f"  epoch {ep} step {step}: mean target NLL {run / (25 * LORA['accum']):.4f} "
                           f"({(time.time() - t0) / (i + 1):.2f} s per example)", flush=True)
                     run = 0.0
         opt.step(); opt.zero_grad()
@@ -207,6 +218,9 @@ def main(argv=None):
                   f"({ts.label.value_counts().to_dict()}), scoring {len(score_these)}", flush=True)
             mg = train_adapter(base, ts, out / f"adapter_{k}", a)
             score_rows(mg, score_these, True, "lora", f)
+            chk = pd.read_csv(f).merge(score_these[["split", "cache_id", "question"]], on=["split", "cache_id", "question"])
+            print(f"adapter {k} sanity (mean probabilities by true label; 'help' labels should get higher P(help)):\n"
+                  + chk.groupby("label")[["p_final", "p_click", "p_caliper"]].mean().round(3).to_string(), flush=True)
             del mg; torch.cuda.empty_cache()
     print(f"-> {f}")
 
