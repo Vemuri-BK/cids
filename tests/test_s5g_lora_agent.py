@@ -34,3 +34,23 @@ def test_targets_and_training_set_balance():
     vc = ts.label.value_counts()
     assert vc["none"] == 20 and vc["click"] == 12 and vc["caliper"] == 8
     assert G.training_set(lab, seed=0).x.tolist() == G.training_set(lab, seed=0).x.tolist()   # seeded
+
+
+def test_lora_targets_skip_vision_and_wrappers():
+    import torch
+
+    class Wrap(torch.nn.Module):                     # like Gemma4ClippableLinear
+        def __init__(self):
+            super().__init__(); self.linear = torch.nn.Linear(4, 4)
+
+    class Attn(torch.nn.Module):
+        def __init__(self, wrapped=False):
+            super().__init__()
+            for n in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                setattr(self, n, Wrap() if wrapped else torch.nn.Linear(4, 4))
+
+    m = torch.nn.Module()
+    m.language_model = torch.nn.Module(); m.language_model.layer0 = Attn()
+    m.vision_tower = torch.nn.Module(); m.vision_tower.layer0 = Attn(wrapped=True)
+    t = G.lora_targets(m)
+    assert len(t) == 4 and all(x.startswith("language_model") for x in t)

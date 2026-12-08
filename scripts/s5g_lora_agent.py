@@ -14,7 +14,7 @@ Modes
     lora       informed prompt + LoRA adapter trained on S5f labels (cheapest acceptable action):
                outer folds = S3k folds.csv; for fold k the adapter trains on the other four folds and scores fold k;
                val is scored by an adapter trained on all train patients. 'none' examples are down-sampled to the
-               number of help examples (seeded). r=16, alpha=32, dropout 0.05, attention projections, lr 1e-4,
+               number of help examples (seeded). r=16, alpha=32, dropout 0.05, language-model attention projections, lr 1e-4,
                1 epoch, gradient accumulation 8 (fixed before training; no tuning on held-out folds).
 """
 from __future__ import annotations
@@ -102,6 +102,15 @@ def score_rows(model, rows, informed, tag, f, t0=None):
             print(f"  {tag}: scored {i + 1}/{len(rows)} ({(time.time() - t0) / (i + 1):.2f} s each)", flush=True)
 
 
+def lora_targets(model, names=LORA["targets"]):
+    """Full names of plain nn.Linear attention projections of the LANGUAGE model only (the decision is text-only;
+    the vision / audio towers use wrapped layers that LoRA cannot attach to and are not needed)."""
+    import torch
+    return [n for n, m in model.named_modules()
+            if type(m) is torch.nn.Linear and n.split(".")[-1] in names
+            and not any(t in n.lower() for t in ("vision", "audio", "image", "multi_modal_projector", "embed_"))]
+
+
 def train_adapter(base_kwargs, rows, out_dir, a):
     """LoRA on the decision target (loss on the target tokens only). Returns a MedGemma-like scorer with the adapter."""
     import torch
@@ -109,8 +118,12 @@ def train_adapter(base_kwargs, rows, out_dir, a):
     import s5b_agent as S
     mg = S.MedGemma(**base_kwargs)
     torch.manual_seed(LORA["seed"])
+    targets = lora_targets(mg.model)
+    if not targets:
+        raise SystemExit("no language-model attention projections found for LoRA")
+    print(f"  LoRA on {len(targets)} language-model layers, e.g. {targets[0]}", flush=True)
     cfg = LoraConfig(r=LORA["r"], lora_alpha=LORA["alpha"], lora_dropout=LORA["dropout"],
-                     target_modules=LORA["targets"], bias="none")
+                     target_modules=targets, bias="none")
     mg.model = get_peft_model(mg.model, cfg)
     if hasattr(mg.model, "enable_input_require_grads"):
         mg.model.enable_input_require_grads()
