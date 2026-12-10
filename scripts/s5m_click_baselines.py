@@ -160,7 +160,12 @@ def step_sam(a, out):
 def nni_mask(session, vol, p):
     """One positive point on one volume; returns the tool's own binary mask (bool, same shape)."""
     import torch
-    session.set_image(np.ascontiguousarray(vol[None].astype(np.float32)))
+    import inspect
+    x = np.ascontiguousarray(vol[None].astype(np.float32))
+    if "image_properties" in inspect.signature(session.set_image).parameters:
+        session.set_image(x, {"spacing": [1.0, 1.0, 1.0]})                # the cache grid is 1 mm isotropic
+    else:
+        session.set_image(x)
     buf = torch.zeros(vol.shape, dtype=torch.uint8)
     session.set_target_buffer(buf)
     session.add_point_interaction(tuple(int(v) for v in p), include_interaction=True)
@@ -174,8 +179,13 @@ def step_nni(a, out):
         import os
         import torch
         from nnInteractive.inference.inference_session import nnInteractiveInferenceSession
-        s = nnInteractiveInferenceSession(device=torch.device("cuda:0"), use_torch_compile=False, verbose=False,
-                                          torch_n_threads=os.cpu_count(), do_autozoom=True, use_pinned_memory=True)
+        import inspect
+        want = dict(device=torch.device("cuda:0"), use_torch_compile=False, verbose=False,
+                    torch_n_threads=os.cpu_count(), do_autozoom=True, use_pinned_memory=True)
+        sig = inspect.signature(nnInteractiveInferenceSession.__init__).parameters
+        kw = {k: v for k, v in want.items() if k in sig}          # the constructor changed across versions
+        print(f"  nnInteractive session args: {sorted(kw)} (dropped: {sorted(set(want) - set(kw))})", flush=True)
+        s = nnInteractiveInferenceSession(**kw)
         s.initialize_from_trained_model_folder(str(Path(a.nni_model).expanduser()))
         return s
 
