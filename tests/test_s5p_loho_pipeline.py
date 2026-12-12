@@ -118,11 +118,11 @@ def test_parity(tmp_path):
         cid = f"duke_v{i}"
         gt = ball((25, 30, 20), 7)
         img = np.stack([np.zeros(SH), np.where(gt, 0.9, 0.1)]).astype(np.float32)
-        np.savez(cache / "val" / f"{cid}.npz", image=img, label=gt[None].astype(np.uint8))
+        np.savez(cache / "train" / f"{cid}.npz", image=img, label=gt[None].astype(np.uint8))   # val = official train
         prob = np.round(np.where(gt | ball((50, 50, 20), 4), 0.8, 0) * 255).astype(np.uint8)
         np.savez(vc / f"{cid}.npz", seg=prob)
         np.savez(tmp_path / f"{cid}_p.npz", prob=prob)
-        r, q = P._case((cid, str(cache / "val" / f"{cid}.npz"), str(tmp_path / f"{cid}_p.npz"), str(tmp_path / f"{cid}_c.npz")))
+        r, q = P._case((cid, str(cache / "train" / f"{cid}.npz"), str(tmp_path / f"{cid}_p.npz"), str(tmp_path / f"{cid}_c.npz")))
         rows += r; rad += q
     t = P.assemble(rows, rad)
     (tmp_path / "s3k" / "val_table.csv").unlink()

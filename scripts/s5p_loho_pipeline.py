@@ -173,12 +173,14 @@ def step_parity(a, out):
     vdir = vdir if any(vdir.glob("*.npz")) else next(vdir.rglob("*.npz")).parent
     root = find_cache_root(str(Path(a.cache_root).expanduser()))
     ids = sorted(vt.cache_id.unique())[: a.n_parity]
+    official = dict(pd.read_csv(a.splits)[["cache_id", "official"]].values)   # our val = official train split
     tmp = Path(tempfile.mkdtemp())
     jobs = []
     for cid in ids:
         z = np.load(vdir / f"{cid}.npz")
         np.savez(tmp / f"{cid}_p.npz", prob=z["seg"])
-        jobs.append((cid, str(root / "val" / f"{cid}.npz"), str(tmp / f"{cid}_p.npz"), str(tmp / f"{cid}.npz")))
+        sub = "train" if official.get(cid, "train") == "train" else "val"
+        jobs.append((cid, str(root / sub / f"{cid}.npz"), str(tmp / f"{cid}_p.npz"), str(tmp / f"{cid}.npz")))
     rows, rad = [], []
     with ProcessPoolExecutor(a.workers) as ex:
         for r, q in ex.map(_case, jobs):
