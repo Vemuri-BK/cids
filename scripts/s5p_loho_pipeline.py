@@ -197,12 +197,13 @@ def step_parity(a, out):
     idx = old.loc[same_pat].index
     diff = (new.loc[idx, cols] - old.loc[idx, cols]).abs().max()
     print(diff.to_string())
-    prob_cols = [c for c in ("seg_prob_mean", "seg_prob_max", "rel_seg_prob", "rad_dist_to_dom_mm") if c in cols]
-    bad = [c for c in cols if diff[c] > (0.005 if c in prob_cols[:3] else 1e-4) and c != "rad_dist_to_dom_mm"]
+    # tolerances: a few boundary voxels may flip (map rounded to 1/255 at the 0.5 cut-off) -> sizes within 5 voxels,
+    # every derived clue within 0.01; anything larger means different code
+    tol = {c: (5.0 if c in ("size_vox", "inter_vox") else 0.0 if c in ("rank", "n_cand", "gt_vox", "is_largest")
+               else 0.01) for c in cols}
+    bad = [c for c in cols if diff[c] > tol[c]]
     if len(same_pat) < 0.9 * len(ids) or bad:
         raise SystemExit(f"parity failed (identical patients {len(same_pat)}/{len(ids)}, columns {bad}): stop")
-    if diff.get("rad_dist_to_dom_mm", 0) > 1e-4:
-        print("note: distance clue differs where two candidates tie on rounded probability (anchor choice)")
     print("parity OK: the Level 2 pipeline reproduces S3k")
 
 
