@@ -27,10 +27,10 @@ def _setup(tmp, n=40):
         cid = f"p{i:03d}"
         near = i % 2 == 0                                 # even: click on a blob -> Cn right; odd: missed -> nni right
         m5a += [_row("train_oof", cid, "expert", 1.0, 30.0), _row("train_oof", cid, "auto", 0.3, 20.0)]
-        s5d += [_row("train_oof", cid, "cn", 0.8 if near else 0.0, 30.0 if near else 5.0),
+        s5d += [_row("train_oof", cid, "cn", 0.8 if near else 0.0, 30.0 if near else 5.0, click_in_gt=7),
                 _row("train_oof", cid, "fmax", 0.6, 28.0),
                 _row("train_oof", cid, "v1_rescue", 0.8 if near else 0.6, 30.0 if near else 28.0)]
-        nni.append(_row("train_oof", cid, "nni_post1", 0.5 if near else 0.75, 31.0, seconds=0.3))
+        nni.append(_row("train_oof", cid, "nni_post1", 0.5 if near else 0.75, 31.0, seconds=0.3, click_in_gt=near))
         oc.append(dict(split="train_oof", cache_id=cid, click="deep", cn_dist_mm=0.0 if near else (np.nan if i % 4 == 1 else 12.0)))
     for d in ("s5a", "s5d", "s5m", "s3v"):
         (tmp / d).mkdir()

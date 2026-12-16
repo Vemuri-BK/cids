@@ -90,10 +90,8 @@ def arms_for_split(df, oc, split):
     cols = get["cn"].columns.intersection(get["nni_post1"].columns)
 
     def pick(choice, other):
-        out = get["cn"][cols].copy()
-        sel = choice != "cn"
-        out.loc[sel, cols] = get[other].loc[sel, cols].to_numpy()
-        return out
+        sel = np.asarray(choice != "cn")
+        return pd.concat([get["cn"].loc[~sel, cols], get[other].loc[sel, cols]]).reindex(ids)
 
     arms = {"auto": get["auto"], "v1_rescue": get["v1_rescue"], "always_cn": get["cn"],
             "always_nni": get["nni_post1"], "always_fmax": get["fmax"]}
