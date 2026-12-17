@@ -70,6 +70,11 @@ RULE_V2 = dict(
         "threshold; decision = S3k frozen rule (route 1: Dice CI lower > 0 and #Dice<0.1 not higher; route 2: "
         "#Dice<0.1 <= 0.75x and Dice >= -0.005; both: #Dice<0.5 <= 1.10x) on train OOF; val reported; parity of the "
         "B0_rad refit with S3k per_patient checked",
+    input_note="QA on duke_012/032/002 showed the cache clips post1 at its 99th percentile (mask p50 = 1.0): nnInteractive "
+               "collapsed (110 -> 0.7 ml) or leaked (14 -> 125 ml). Pre-registered remedy, chosen on physical grounds "
+               "before any subtraction result was seen: run all V1 + V2 probes a second time on the subtraction "
+               "post1 - pre (out dir s6j_fm_sub); the post1 run stays the frozen V1. Both runs are reported; the "
+               "subtraction run is the primary V2 test",
     data="train OOF decides; val reported; test never read")
 RULE = dict(
     prompt="one positive point at the deepest interior voxel of each kept component (>= 0.1 ml) of the automatic "
@@ -92,6 +97,16 @@ def prompt_points(auto):
     """Deepest interior voxel of each component >= 0.1 ml of the automatic mask."""
     import s5a_answers as A
     return [A.deepest_point(c) for c in A.components(auto)]
+
+
+def fm_input(img, kind):
+    """Image given to nnInteractive. The cache clips each channel at its own 99th percentile, so most enhancing
+    tumour voxels are a flat 1.0 in post1; the subtraction post1 - pre keeps the pre-contrast variation there."""
+    if kind == "post1":
+        return img[1].astype(np.float32)
+    if kind == "sub":
+        return img[1].astype(np.float32) - img[0].astype(np.float32)
+    raise ValueError(kind)
 
 
 def axial_box(comp, pad=PAD_VOX):
@@ -181,6 +196,7 @@ def step_fm(a, out):
     t0 = time.time()
     for i, (cid, split, path, lab_path, kept) in enumerate(jobs):
         img, gt = load_case(path); gt = gt > 0; body = img[1] > 0
+        vol = fm_input(img, a.fm_input)
         lab = np.load(lab_path)["lab"]
         auto = np.isin(lab, kept) if kept else np.zeros(gt.shape, bool)
         pts = prompt_points(auto)
@@ -189,15 +205,15 @@ def step_fm(a, out):
             row.update(fm_empty=1)
         else:
             t = time.time()
-            fm = fm_mask(sess, img[1], pts)
+            fm = fm_mask(sess, vol, pts)
             row.update(fm_seconds=time.time() - t, fm_empty=int(not fm.any()), agree_dice=A.dice(auto, fm))
-            sep = fm if len(pts) == 1 else np.any([fm_mask(sess, img[1], [p]) for p in pts], axis=0)
+            sep = fm if len(pts) == 1 else np.any([fm_mask(sess, vol, [p]) for p in pts], axis=0)
             row.update(agree_dice_sep=A.dice(auto, sep))
             for name, m in (("auto", auto), ("fm", fm), ("union", auto | fm), ("fmsep", sep)):
                 row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
             # V2 probes (same scan in memory; V1 columns above unchanged)
             t = time.time()
-            bx = fm_mask(sess, img[1], [], [axial_box(c) for c in A.components(auto)])
+            bx = fm_mask(sess, vol, [], [axial_box(c) for c in A.components(auto)])
             row.update(box_seconds=time.time() - t, box_empty=int(not bx.any()), agree_dice_box=A.dice(auto, bx))
             for name, m in (("box", bx), ("boxunion", auto | bx)):
                 row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
@@ -207,8 +223,8 @@ def step_fm(a, out):
             if not c.any():
                 continue
             vc = c.sum()
-            f1 = fm_mask(sess, img[1], [A.deepest_point(c)])
-            f2 = fm_mask(sess, img[1], [], [axial_box(c)])
+            f1 = fm_mask(sess, vol, [A.deepest_point(c)])
+            f2 = fm_mask(sess, vol, [], [axial_box(c)])
             crow.append(dict(cache_id=cid, k=k, cand_ml=vc / 1000,
                              cand_fm_agree_pt=A.dice(c, f1), cand_fm_logv_pt=abs(np.log((f1.sum() + 10) / (vc + 10))),
                              cand_fm_agree_box=A.dice(c, f2), cand_fm_logv_box=abs(np.log((f2.sum() + 10) / (vc + 10)))))
@@ -521,13 +537,20 @@ def main(argv=None):
     ap.add_argument("--nni_model", default="~/models/nnInteractive/nnInteractive_v1.0")
     ap.add_argument("--tta", default="")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--fm_input", choices=["post1", "sub"], default="post1",
+                    help="post1 = V1 as frozen; sub = post1 - pre (pre-registered V2 input, see fm_rule_v2.json)")
     ap.add_argument("--jury_config", default=str(ROOT / "configs" / "s3i_subset_jury.json"))
     a = ap.parse_args(argv)
     out = Path(a.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
     if not (out / "fm_rule.json").exists():
         (out / "fm_rule.json").write_text(json.dumps(RULE, indent=1))             # frozen before anything is scored
     if not (out / "fm_rule_v2.json").exists():
-        (out / "fm_rule_v2.json").write_text(json.dumps(RULE_V2, indent=1))
+        (out / "fm_rule_v2.json").write_text(json.dumps(dict(RULE_V2, fm_input=a.fm_input), indent=1))
+    if a.step == "fm":
+        info = out / "fm_input.txt"
+        if info.exists() and info.read_text().strip() != a.fm_input:
+            raise SystemExit(f"{out} was started with --fm_input {info.read_text().strip()}; use another --out")
+        info.write_text(a.fm_input)
     dict(fm=step_fm, analyse=step_analyse)[a.step](a, out)
 
 
