@@ -48,9 +48,11 @@ RULE = dict(
     qc_recipe="StandardScaler + LogisticRegression(C=1), cross-fitted on S3k outer folds; val from all-train fit; "
               "NaN FM features (empty automatic mask) -> 0 with fm_empty = 1",
     G1="AUROC(Dice<0.5) TAB+FM - TAB, paired bootstrap 95% CI lower bound > 0 on train OOF; val same sign",
-    G2="top 10% by TAB+FM risk, replace auto by FM if agreement Dice < 0.5; All-Fields vs auto CI lower bound > 0 "
-       "and mean Dice >= auto - 0.005 (all patients, train OOF)",
-    G3="G2 repair then QC clicks (S6e budget) in TAB+FM order vs QC clicks in TAB order: All-Fields CI lower > 0",
+    G2="top 10% by TAB+FM risk, replace auto by FM if agreement Dice < 0.5 AND the FM mask is non-empty; All-Fields "
+       "vs auto CI lower bound > 0 and mean Dice >= auto - 0.005 (all patients, train OOF); helped / hurt counts logged",
+    G3="G2 repair, then QC clicks (S6e budget) to the riskiest NOT-repaired patients in TAB+FM order, vs QC clicks in "
+       "the Version 1 QC order: All-Fields CI lower > 0",
+    prompts_multifocal="primary: all points in ONE nnInteractive call; descriptive: one call per point, union",
     data="train OOF decides; val reported; test never read", bootstrap=dict(n=5000, seed=0))
 
 
@@ -135,7 +137,9 @@ def step_fm(a, out):
             t = time.time()
             fm = fm_mask(sess, img[1], pts)
             row.update(fm_seconds=time.time() - t, fm_empty=int(not fm.any()), agree_dice=A.dice(auto, fm))
-            for name, m in (("auto", auto), ("fm", fm), ("union", auto | fm)):
+            sep = fm if len(pts) == 1 else np.any([fm_mask(sess, img[1], [p]) for p in pts], axis=0)
+            row.update(agree_dice_sep=A.dice(auto, sep))
+            for name, m in (("auto", auto), ("fm", fm), ("union", auto | fm), ("fmsep", sep)):
                 row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
         pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
         if (i + 1) % 50 == 0 or i + 1 == len(jobs):
@@ -225,7 +229,9 @@ def step_analyse(a, out):
             d = d.join(tta.reindex(t.index)[TTA_COLS].astype(float))
         X[s] = d.fillna(d.median(numeric_only=True))
         Y[s] = dict(fail05=(t.dice < 0.5).to_numpy(int), fail01=(t.dice < 0.1).to_numpy(int),
-                    allgain=((t.all_click - t.all_auto) > 0).to_numpy(int))
+                    allgain=((t.all_click - t.all_auto) > 0).to_numpy(int),
+                    stagefix=((t.st_click - t.st_auto) > 0).to_numpy(int),
+                    size_err_gt5=((t.d_expert3d - t.d_auto3d).abs() > 5).to_numpy(int))
     f_tr = tabs["train_oof"].index.map(folds).to_numpy()
     risk = {s: {} for s in tabs}
     for name, cols in sets.items():
@@ -239,6 +245,11 @@ def step_analyse(a, out):
             for tgt, y in Y[s].items():
                 rows.append(dict(split=s, qc=name, target=tgt, n_pos=int(y.sum()), auroc=auroc(risk[s][name], y),
                                  precision_at_10=float(y[top].mean()), recall_at_10=float(y[top].sum() / max(y.sum(), 1))))
+        rv = t.risk_baseline.to_numpy(float).copy(); rv[~np.isfinite(rv)] = np.nanmax(rv[np.isfinite(rv)]) + 1
+        top = np.zeros(len(t), bool); top[qcp[s][:k]] = True
+        for tgt, y in Y[s].items():
+            rows.append(dict(split=s, qc="V1_QC_S3n (reference)", target=tgt, n_pos=int(y.sum()), auroc=auroc(rv, y),
+                             precision_at_10=float(y[top].mean()), recall_at_10=float(y[top].sum() / max(y.sum(), 1))))
     QC = pd.DataFrame(rows); QC.to_csv(out / "fm_qc.csv", index=False)
     yt = Y["train_oof"]["fail05"]
     g1 = dict(auc_tab=auroc(risk["train_oof"]["TAB"], yt), auc_tabfm=auroc(risk["train_oof"]["TAB+FM"], yt),
@@ -255,7 +266,8 @@ def step_analyse(a, out):
         e = m5a[(m5a.split == s) & (m5a["mask"] == "expert")].set_index("cache_id").reindex(t.index)
         d = fmm.set_index("cache_id").reindex(t.index)
         ok = {}
-        for arm in ("auto", "fm", "union"):
+        arms = ["auto", "fm", "union"] + (["fmsep"] if "fmsep_dice" in d else [])
+        for arm in arms:
             mm = pd.DataFrame(dict(volume_ml=d[f"{arm}_volume_ml"], diameter_mm=d[f"{arm}_diameter_mm"],
                                    t_stage=d[f"{arm}_t_stage"], n_lesions=d[f"{arm}_n_lesions"], side=d[f"{arm}_side"]),
                               index=t.index)
@@ -264,21 +276,27 @@ def step_analyse(a, out):
                            dice=d[f"{arm}_dice"].astype(float).to_numpy())
         empty = t["empty"].astype(bool).to_numpy()
         base = dict(st=t.st_auto.to_numpy(float), all=t.all_auto.to_numpy(float), dice=t.dice.fillna(0).to_numpy(float))
-        for arm in ("fm", "union"):                       # no FM mask (empty automatic mask): keep the automatic outcome
+        for arm in [x for x in arms if x != "auto"]:      # no FM mask (empty automatic mask): keep the automatic outcome
             bad = empty | np.isnan(ok[arm]["dice"])
             for key in ("st", "all", "dice"):
                 ok[arm][key] = np.where(bad, base[key], ok[arm][key])
         k = int(np.ceil(TOP * len(t)))
         top = np.zeros(len(t), bool); top[order_by(risk[s]["TAB+FM"], empty)[:k]] = True
         agree = d.agree_dice.astype(float).fillna(1.0).to_numpy()
-        for arm in ("fm", "union"):
-            sel = top & (agree < 0.5) & ~empty
+        fm_ok = (d.fm_empty.fillna(1).astype(float).to_numpy() == 0)
+        for arm in [x for x in arms if x != "auto"]:
+            sel = top & (agree < 0.5) & ~empty & fm_ok
             new = {q: np.where(sel, ok[arm][q], base[q]) for q in base}
-            r = dict(split=s, repair=f"replace_with_{arm}" if arm == "fm" else "union", n_repaired=int(sel.sum()),
+            r = dict(split=s, repair={"fm": "replace_with_fm", "union": "union", "fmsep": "replace_with_fm_per_blob"}[arm],
+                     n_repaired=int(sel.sum()),
                      dice=float(new["dice"].mean()), t_stage=float(new["st"].mean()), all_fields=float(new["all"].mean()),
                      auto_dice=float(base["dice"].mean()), auto_t_stage=float(base["st"].mean()),
                      auto_all_fields=float(base["all"].mean()))
             rep_rows.append(r)
+            r.update(helped_all=int((new["all"] > base["all"]).sum()), hurt_all=int((new["all"] < base["all"]).sum()),
+                     helped_stage=int((new["st"] > base["st"]).sum()), hurt_stage=int((new["st"] < base["st"]).sum()),
+                     dice_up=int((new["dice"] > base["dice"] + 0.05).sum()),
+                     dice_down=int((new["dice"] < base["dice"] - 0.05).sum()))
             if arm == "fm":
                 pa = paired(new["all"], base["all"]); pdice = paired(new["dice"], base["dice"])
                 claims[f"G2_{s}"] = dict(all_fields=pa, dice=pdice,
@@ -286,7 +304,7 @@ def step_analyse(a, out):
                 # G3: repair, then QC clicks with the S6e budget
                 S = int(np.ceil(V.BUDGET_FRAC * len(t))) * V.CLICK_S
                 n_click = int(S / V.CLICK_S)
-                ord_fm = order_by(risk[s]["TAB+FM"], empty)
+                ord_fm = [i for i in order_by(risk[s]["TAB+FM"], empty) if not sel[i]]   # skip repaired patients
                 click = np.zeros(len(t), bool); click[ord_fm[:n_click]] = True
                 g3_all = np.where(click, t.all_click, new["all"]); g3_st = np.where(click, t.st_click, new["st"])
                 ref_click = np.zeros(len(t), bool); ref_click[qcp[s][:n_click]] = True
@@ -301,6 +319,7 @@ def step_analyse(a, out):
     R = pd.DataFrame(rep_rows); R.to_csv(out / "fm_repair.csv", index=False)
     (out / "fm_claims.json").write_text(json.dumps(claims, indent=1))
     pd.set_option("display.width", 220)
+    print("masks: train OOF from out-of-fold SegResNet candidates (S3g cases) + S3k B0_rad; val from S3f cases")
     print("FM agreement Dice (non-empty): train median",
           float(fmm[fmm.split == "train_oof"].agree_dice.median()), "| val median",
           float(fmm[fmm.split == "val"].agree_dice.median()))
