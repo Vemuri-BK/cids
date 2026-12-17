@@ -20,6 +20,15 @@ val reported; patient bootstrap n 5000, seed 0)
         alone in TAB order: All-Fields-Correct, CI lower bound > 0 (T-stage reported)
     Descriptive: recall / precision at 10% for Dice < 0.5, Dice < 0.1 and 'click improves the report';
     replace vs union repair; repair by failure type proxy (FM-vs-expert gain on Dice >= / < 0.5).
+V2 (fm_rule_v2.json, written before the full run; the 10-patient smoke test had been seen, V1 columns only)
+    Extra probes in the SAME pass (V1 columns unchanged): a 2D axial box (largest-area slice of each kept component,
+    padded PAD_VOX voxels) -> box mask; every Stage-1 candidate blob (<= 5) prompted on its own with a point and a box
+    -> per-candidate FM agreement (fm_candidates.csv).
+    V2a box repair: top 10% by TAB+FM risk, agreement(auto, box) < 0.5, box non-empty -> replace by box mask
+    V2b guarded union: top 10% by TAB+FM risk, box non-empty, box volume <= 3 x auto volume -> auto OR box
+        V2a / V2b: same success test as G2 (All-Fields CI lower > 0 and mean Dice >= auto - 0.005, train OOF)
+    V2c jury + FM: S3k B0_rad vs B0_rad + 5 candidate FM features, same S3k folds / seeds / grid / threshold rule;
+        decision = the S3k frozen rule (route 1 or route 2) on train OOF; val reported
 Usage
     CUDA_VISIBLE_DEVICES=1 python -u scripts/s6j_fm_opinion.py --step fm --cache_root ~/data      (nnunet/nni env)
     python -u scripts/s6j_fm_opinion.py --step analyse [--tta outputs/s6g_tta/tta_features.csv]  (vlm env)
@@ -42,6 +51,26 @@ QC_BASE = ["kept_prob_mean", "kept_prob_max", "margin_kept_min", "margin_drop_ma
 FM_FEATS = ["fm_disagree", "fm_logd_diff", "fm_logv_diff", "fm_stage_diff", "fm_empty"]
 TTA_COLS = ["tta_d3_std", "tta_d3_range", "tta_dax_std", "tta_entropy", "tta_pair_dice", "tta_largest_off"]
 TOP = 0.10
+PAD_VOX = 5                                    # 5 mm at the 1 mm cache grid
+CAND_RAW = ["cand_fm_agree_pt", "cand_fm_logv_pt", "cand_fm_agree_box", "cand_fm_logv_box"]
+CAND_FM = CAND_RAW + ["rel_fm_agree_pt"]
+RULE_V2 = dict(
+    written="before the full fm run; after the 10-patient smoke test (train duke_001..duke_041, V1 columns only)",
+    V1_unchanged="fm_rule.json (G1-G3) frozen and evaluated exactly as written",
+    box_prompt=f"2D axial box on the largest-area axial slice of each kept component, padded {PAD_VOX} voxels "
+               "(1 mm grid), all boxes in ONE nnInteractive call; no expert information",
+    candidate_probe="each Stage-1 candidate (S3k table rows, <= 5) prompted alone: deepest-voxel point, and box as "
+                    "above; features: agreement Dice(candidate, FM), |log FM/candidate volume| for point and box, "
+                    "point agreement minus the patient's best point agreement",
+    V2a="top 10% by TAB+FM risk, agreement(auto, box) < 0.5, box mask non-empty, auto non-empty -> replace by box mask; "
+        "All-Fields vs auto CI lower > 0 and mean Dice >= auto - 0.005 (train OOF); helped / hurt logged",
+    V2b="top 10% by TAB+FM risk, box non-empty, auto non-empty, box volume <= 3 x auto volume -> auto OR box; "
+        "same test as V2a",
+    V2c="jury B0_rad vs B0_rad + candidate FM features (5): same S3k outer folds, seeds, HGB grid, inner-fold "
+        "threshold; decision = S3k frozen rule (route 1: Dice CI lower > 0 and #Dice<0.1 not higher; route 2: "
+        "#Dice<0.1 <= 0.75x and Dice >= -0.005; both: #Dice<0.5 <= 1.10x) on train OOF; val reported; parity of the "
+        "B0_rad refit with S3k per_patient checked",
+    data="train OOF decides; val reported; test never read")
 RULE = dict(
     prompt="one positive point at the deepest interior voxel of each kept component (>= 0.1 ml) of the automatic "
            "mask; nnInteractive v1.0, post-contrast volume; no expert information",
@@ -65,7 +94,24 @@ def prompt_points(auto):
     return [A.deepest_point(c) for c in A.components(auto)]
 
 
-def fm_mask(session, vol, points):
+def axial_box(comp, pad=PAD_VOX):
+    """Half-open [[x0,x1],[y0,y1],[z,z+1]] box on the largest-area axial slice of a component (axis 2 = axial)."""
+    import s6b_caliper_realism as C
+    ax = C.AXIAL_AXIS
+    area = comp.sum(axis=tuple(i for i in range(3) if i != ax))
+    z = int(np.argmax(area))
+    sl = np.take(comp, z, axis=ax)
+    idx = np.argwhere(sl)
+    other = [i for i in range(3) if i != ax]
+    box = [None] * 3
+    for j, d in enumerate(other):
+        lo, hi = int(idx[:, j].min()) - pad, int(idx[:, j].max()) + 1 + pad
+        box[d] = [max(lo, 0), min(hi, comp.shape[d])]
+    box[ax] = [z, z + 1]
+    return box
+
+
+def fm_mask(session, vol, points, boxes=()):
     import inspect
     import torch
     x = np.ascontiguousarray(vol[None].astype(np.float32))
@@ -77,6 +123,8 @@ def fm_mask(session, vol, points):
     session.set_target_buffer(buf)
     for p in points:
         session.add_point_interaction(tuple(int(v) for v in p), include_interaction=True)
+    for b in boxes:
+        session.add_bbox_interaction([[int(lo), int(hi)] for lo, hi in b], include_interaction=True)
     m = session.target_buffer.clone().cpu().numpy() > 0
     session.reset_interactions()
     return m
@@ -108,6 +156,12 @@ def step_fm(a, out):
     root = find_cache_root(str(Path(a.cache_root).expanduser()))
     sp = pd.read_csv(a.splits)
     pp = pd.read_csv(Path(a.s3k).expanduser() / "per_patient.csv")
+    cands = {}
+    for split in ("train_oof", "val"):
+        tb = pd.read_csv(Path(a.s3k).expanduser() / f"{split}_table.csv", usecols=["cache_id", "k"])
+        for cid, g in tb[tb.k >= 0].groupby("cache_id"):
+            cands[cid] = sorted(int(k) for k in g.k)
+    fc = out / "fm_candidates.csv"
     lr = int(json.loads((Path(a.s5a).expanduser() / "geometry.json").read_text())["lr_axis"])
     f = out / "fm_measures.csv"
     done = set(pd.read_csv(f).cache_id) if f.exists() else set()
@@ -141,6 +195,25 @@ def step_fm(a, out):
             row.update(agree_dice_sep=A.dice(auto, sep))
             for name, m in (("auto", auto), ("fm", fm), ("union", auto | fm), ("fmsep", sep)):
                 row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
+            # V2 probes (same scan in memory; V1 columns above unchanged)
+            t = time.time()
+            bx = fm_mask(sess, img[1], [], [axial_box(c) for c in A.components(auto)])
+            row.update(box_seconds=time.time() - t, box_empty=int(not bx.any()), agree_dice_box=A.dice(auto, bx))
+            for name, m in (("box", bx), ("boxunion", auto | bx)):
+                row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
+        crow = []
+        for k in cands.get(cid, []):
+            c = lab == k
+            if not c.any():
+                continue
+            vc = c.sum()
+            f1 = fm_mask(sess, img[1], [A.deepest_point(c)])
+            f2 = fm_mask(sess, img[1], [], [axial_box(c)])
+            crow.append(dict(cache_id=cid, k=k, cand_ml=vc / 1000,
+                             cand_fm_agree_pt=A.dice(c, f1), cand_fm_logv_pt=abs(np.log((f1.sum() + 10) / (vc + 10))),
+                             cand_fm_agree_box=A.dice(c, f2), cand_fm_logv_box=abs(np.log((f2.sum() + 10) / (vc + 10)))))
+        if crow:
+            pd.DataFrame(crow).to_csv(fc, mode="a", header=not fc.exists(), index=False)
         pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
         if (i + 1) % 50 == 0 or i + 1 == len(jobs):
             print(f"  {i + 1}/{len(jobs)} | {(time.time() - t0) / 60:.1f} min", flush=True)
@@ -267,7 +340,8 @@ def step_analyse(a, out):
         d = fmm.set_index("cache_id").reindex(t.index)
         ok = {}
         arms = ["auto", "fm", "union"] + (["fmsep"] if "fmsep_dice" in d else [])
-        for arm in arms:
+        v2arms = ["box", "boxunion"] if "box_dice" in d else []
+        for arm in arms + v2arms:
             mm = pd.DataFrame(dict(volume_ml=d[f"{arm}_volume_ml"], diameter_mm=d[f"{arm}_diameter_mm"],
                                    t_stage=d[f"{arm}_t_stage"], n_lesions=d[f"{arm}_n_lesions"], side=d[f"{arm}_side"]),
                               index=t.index)
@@ -276,7 +350,7 @@ def step_analyse(a, out):
                            dice=d[f"{arm}_dice"].astype(float).to_numpy())
         empty = t["empty"].astype(bool).to_numpy()
         base = dict(st=t.st_auto.to_numpy(float), all=t.all_auto.to_numpy(float), dice=t.dice.fillna(0).to_numpy(float))
-        for arm in [x for x in arms if x != "auto"]:      # no FM mask (empty automatic mask): keep the automatic outcome
+        for arm in [x for x in arms + v2arms if x != "auto"]:      # no FM mask (empty automatic mask): keep the automatic outcome
             bad = empty | np.isnan(ok[arm]["dice"])
             for key in ("st", "all", "dice"):
                 ok[arm][key] = np.where(bad, base[key], ok[arm][key])
@@ -316,7 +390,31 @@ def step_analyse(a, out):
                     m2 = sel & gm
                     rep_rows.append(dict(split=s, repair=f"replace_with_fm | {g}", n_repaired=int(m2.sum()),
                                          dice=float((ok["fm"]["dice"][m2] - base["dice"][m2]).mean()) if m2.any() else np.nan))
+        # ---- V2a / V2b (fm_rule_v2.json)
+        if v2arms:
+            box_ok = (d.box_empty.fillna(1).astype(float).to_numpy() == 0)
+            ag_box = d.agree_dice_box.astype(float).fillna(1.0).to_numpy()
+            vol_ok = (d.box_volume_ml.astype(float) <= 3 * d.auto_volume_ml.astype(float)).fillna(False).to_numpy()
+            for key, arm, sel in (("V2a", "box", top & (ag_box < 0.5) & ~empty & box_ok),
+                                  ("V2b", "boxunion", top & ~empty & box_ok & vol_ok)):
+                new = {q: np.where(sel, ok[arm][q], base[q]) for q in base}
+                pa = paired(new["all"], base["all"]); pdice = paired(new["dice"], base["dice"])
+                claims[f"{key}_{s}"] = dict(all_fields=pa, dice=pdice, t_stage=paired(new["st"], base["st"]),
+                                            n_repaired=int(sel.sum()),
+                                            holds=bool(pa["ci95"][0] > 0 and pdice["diff"] >= -0.005))
+                rep_rows.append(dict(split=s, repair=f"{key} {arm}", n_repaired=int(sel.sum()),
+                                     dice=float(new["dice"].mean()), t_stage=float(new["st"].mean()),
+                                     all_fields=float(new["all"].mean()), auto_dice=float(base["dice"].mean()),
+                                     auto_t_stage=float(base["st"].mean()), auto_all_fields=float(base["all"].mean()),
+                                     helped_all=int((new["all"] > base["all"]).sum()),
+                                     hurt_all=int((new["all"] < base["all"]).sum()),
+                                     helped_stage=int((new["st"] > base["st"]).sum()),
+                                     hurt_stage=int((new["st"] < base["st"]).sum()),
+                                     dice_up=int((new["dice"] > base["dice"] + 0.05).sum()),
+                                     dice_down=int((new["dice"] < base["dice"] - 0.05).sum())))
     R = pd.DataFrame(rep_rows); R.to_csv(out / "fm_repair.csv", index=False)
+    if (out / "fm_candidates.csv").exists():
+        claims["V2c"] = jury_fm(a, out)
     (out / "fm_claims.json").write_text(json.dumps(claims, indent=1))
     pd.set_option("display.width", 220)
     print("masks: train OOF from out-of-fold SegResNet candidates (S3g cases) + S3k B0_rad; val from S3f cases")
@@ -329,6 +427,81 @@ def step_analyse(a, out):
     print(R.round(3).to_string(index=False))
     print("\nclaims:", json.dumps(claims, indent=1))
     print(f"-> {out}")
+
+
+def candidate_table(t, cf):
+    t = t.merge(cf[["cache_id", "k"] + CAND_RAW], on=["cache_id", "k"], how="left")
+    real = t.k >= 0
+    miss = t.loc[real, CAND_RAW].isna().any(axis=1)
+    if miss.any():
+        raise SystemExit(f"fm_candidates.csv lacks {int(miss.sum())} candidates (e.g. "
+                         f"{t.loc[real][miss.to_numpy()].cache_id.iloc[0]}): run --step fm")
+    t[CAND_RAW] = t[CAND_RAW].fillna(0.0)
+    t["rel_fm_agree_pt"] = 0.0
+    t.loc[real, "rel_fm_agree_pt"] = (t.loc[real, "cand_fm_agree_pt"] -
+                                      t[real].groupby("cache_id").cand_fm_agree_pt.transform("max"))
+    return t
+
+
+def jury_fm(a, out):
+    """V2c: S3k B0_rad vs B0_rad + candidate FM features, identical folds / seeds / grid / threshold rule."""
+    import s3i_subset_jury as S
+    import s3j_selection_tradeoff as Jt
+    import s3k_radiomics_matched as K
+    from cids.radiomics import RAD_ALL
+    C = json.loads(Path(a.jury_config).expanduser().read_text())
+    FB = list(C["finder_features"]) + RAD_ALL + K.REL2
+    arms = {"B0_rad": FB, "B0_rad_fm": FB + CAND_FM}
+    cf = pd.read_csv(out / "fm_candidates.csv").drop_duplicates(["cache_id", "k"], keep="last")
+    s3k = Path(a.s3k).expanduser()
+    pats = {}
+    for split in ("train_oof", "val"):
+        f = out / f"v2c_{split}_table.csv"
+        candidate_table(pd.read_csv(s3k / f"{split}_table.csv"), cf).to_csv(f, index=False)
+        pats[split] = Jt.load_patients(f, FB + CAND_FM, C["forbidden_features"])
+    folds = dict(pd.read_csv(Path(a.folds).expanduser())[["cache_id", "outer_fold"]].values)
+    dec = {s: {n: {} for n in arms} for s in pats}
+    sco = {s: {n: {} for n in arms} for s in pats}
+
+    def apply(split, ps, fitted):
+        for n, (arm, model, t) in fitted.items():
+            for p in ps:
+                dec[split][n][p["cid"]] = Jt.decide_threshold(arm, model, p, t)
+                sco[split][n][p["cid"]] = arm.scores(model, p) if p["K"] > 0 else np.zeros(0)
+    train = pats["train_oof"]
+    for f in range(C["outer_folds"]):
+        tr = [p for p in train if folds[p["cid"]] != f]; te = [p for p in train if folds[p["cid"]] == f]
+        seed = C["seed"] + 101 * (f + 1)
+        apply("train_oof", te, {n: K.fit_arm(n, cols, tr, C, seed)[:3] for n, cols in arms.items()})
+        print(f"  V2c outer fold {f} done", flush=True)
+    apply("val", pats["val"], {n: K.fit_arm(n, cols, train, C, C["seed"])[:3] for n, cols in arms.items()})
+    res, per = {}, []
+    ref = pd.read_csv(s3k / "per_patient.csv").set_index(["split", "cache_id"]).B0_rad_dice
+    for split, ps in pats.items():
+        rows = {n: Jt.summarise(ps, dec[split][n], split, n) for n in arms}
+        d = {n: np.array([S.dice_counts(p["tgt"], dec[split][n][p["cid"]]) for p in ps]) for n in arms}
+        c = S.compare("B0_rad_fm", "B0_rad", d["B0_rad_fm"], d["B0_rad"], C, "all")
+        lo, hi = K.auc_diff_boot(ps, sco[split]["B0_rad"], sco[split]["B0_rad_fm"])
+        refd = np.array([ref.get((split, p["cid"]), np.nan) for p in ps], float)
+        r = dict(rows={n: {k: (float(v) if isinstance(v, (int, float, np.floating, np.integer)) else v)
+                           for k, v in rows[n].items()} for n in rows},
+                 paired=dict(mean_diff=float(c["mean_diff"]), ci95=[float(c["ci95_lo"]), float(c["ci95_hi"])],
+                             better=int(c["better"]), worse=int(c["worse"])),
+                 candidate_auc=dict(B0_rad=K.candidate_auc(ps, sco[split]["B0_rad"]),
+                                    B0_rad_fm=K.candidate_auc(ps, sco[split]["B0_rad_fm"]), ci95=[lo, hi]),
+                 parity_B0_rad_max_abs_diff=float(np.nanmax(np.abs(refd - d["B0_rad"]))) if np.isfinite(refd).any()
+                 else None)
+        if split == "train_oof":
+            r["rule"] = K.rule_check(rows["B0_rad"], rows["B0_rad_fm"], c["ci95_lo"])
+            r["holds"] = bool(r["rule"]["radiomics_qualify"])        # S3k rule: 'B qualifies over A'
+        res[split] = r
+        for i, p in enumerate(ps):
+            per.append(dict(split=split, cache_id=p["cid"], K=p["K"], B0_rad_dice=d["B0_rad"][i],
+                            B0_rad_fm_dice=d["B0_rad_fm"][i],
+                            B0_rad_subset=S.mask_str(p, dec[split]["B0_rad"][p["cid"]]),
+                            B0_rad_fm_subset=S.mask_str(p, dec[split]["B0_rad_fm"][p["cid"]])))
+    pd.DataFrame(per).to_csv(out / "v2c_per_patient.csv", index=False)
+    return res
 
 
 def main(argv=None):
@@ -348,10 +521,13 @@ def main(argv=None):
     ap.add_argument("--nni_model", default="~/models/nnInteractive/nnInteractive_v1.0")
     ap.add_argument("--tta", default="")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--jury_config", default=str(ROOT / "configs" / "s3i_subset_jury.json"))
     a = ap.parse_args(argv)
     out = Path(a.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
     if not (out / "fm_rule.json").exists():
         (out / "fm_rule.json").write_text(json.dumps(RULE, indent=1))             # frozen before anything is scored
+    if not (out / "fm_rule_v2.json").exists():
+        (out / "fm_rule_v2.json").write_text(json.dumps(RULE_V2, indent=1))
     dict(fm=step_fm, analyse=step_analyse)[a.step](a, out)
 
 
