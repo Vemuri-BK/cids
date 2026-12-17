@@ -21,8 +21,9 @@ def test_prompt_points_one_per_component():
 
 
 class FakeSession:
+    n_set = 0
     def set_image(self, x):
-        self.shape = x.shape[1:]
+        self.shape = x.shape[1:]; self.n_set += 1
     def set_target_buffer(self, b):
         self.target_buffer = b
     def add_point_interaction(self, p, include_interaction=True):
@@ -47,8 +48,11 @@ def test_axial_box_and_box_prompt():
     b = J.axial_box(c, pad=2)
     assert b[2][1] - b[2][0] == 1 and 5 <= b[2][0] <= 8                     # 2D: one axial slice of max area
     assert b[0] == [8, 17] and b[1] == [6, 22]
-    m = J.fm_mask(FakeSession(), np.zeros(c.shape), [], [b])
+    fs, v = FakeSession(), np.zeros(c.shape)
+    m = J.fm_mask(fs, v, [], [b])
     assert m.sum() == 9 * 16
+    m2 = J.fm_mask(fs, v, [(1, 1, 1)])                                  # same image: not set again, fresh buffer
+    assert fs.n_set == 1 and m2.sum() == 1
 
 
 def test_analyse(tmp_path):

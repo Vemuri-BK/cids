@@ -129,11 +129,13 @@ def axial_box(comp, pad=PAD_VOX):
 def fm_mask(session, vol, points, boxes=()):
     import inspect
     import torch
-    x = np.ascontiguousarray(vol[None].astype(np.float32))
-    if "image_properties" in inspect.signature(session.set_image).parameters:
-        session.set_image(x, {"spacing": [1.0, 1.0, 1.0]})
-    else:
-        session.set_image(x)
+    if getattr(session, "_cids_vol", None) is not vol:         # set (and preprocess) each patient's image once
+        x = np.ascontiguousarray(vol[None].astype(np.float32))
+        if "image_properties" in inspect.signature(session.set_image).parameters:
+            session.set_image(x, {"spacing": [1.0, 1.0, 1.0]})
+        else:
+            session.set_image(x)
+        session._cids_vol = vol
     buf = torch.zeros(vol.shape, dtype=torch.uint8)
     session.set_target_buffer(buf)
     for p in points:
