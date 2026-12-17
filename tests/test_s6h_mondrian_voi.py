@@ -46,6 +46,8 @@ def test_end_to_end_with_tta(tmp_path):
     ids = s5a[s5a["mask"] == "expert"].cache_id.unique()
     rng = np.random.default_rng(0)
     pd.DataFrame({"cache_id": ids, **{c: rng.random(len(ids)) for c in H.TTA_COLS}}).to_csv(tmp_path / "tta.csv", index=False)
+    q = pd.read_csv(tmp_path / "s3n" / "train.csv"); q.loc[0, "risk_baseline"] = np.inf    # as S3n writes for empty masks
+    q.to_csv(tmp_path / "s3n" / "train.csv", index=False)
     args[args.index("--out") + 1] = str(tmp_path / "h")
     H.main(args + ["--tta", str(tmp_path / "tta.csv")])
     o = tmp_path / "h"

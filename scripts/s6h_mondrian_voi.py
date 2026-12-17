@@ -115,7 +115,8 @@ def isotonic_gain(tabs, folds, target):
     tr, va = tabs["train_oof"], tabs["val"]
     def risk(t):
         r = t.risk_baseline.to_numpy(float).copy()
-        r[t["empty"].astype(bool).to_numpy()] = np.nanmax(r) + 1.0        # empty masks are the riskiest (QC order)
+        top = np.nanmax(r[np.isfinite(r)]) + 1.0 if np.isfinite(r).any() else 1.0
+        r[~np.isfinite(r) | t["empty"].astype(bool).to_numpy()] = top       # empty / infinite risk = riskiest (QC order)
         return r
     xr, yr = risk(tr), target(tr)
     f = tr.index.map(folds).to_numpy()
