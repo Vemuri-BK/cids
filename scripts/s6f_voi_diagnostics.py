@@ -128,7 +128,7 @@ def main(argv=None):
         cal_on_empty = {k: int(((r["act"] == "caliper") & ~ne.to_numpy()).sum()) for k, r in res.items()
                         if r["act"] is not None}
         d1.append(dict(split=split, n=len(t), n_empty_auto=int((~ne).sum()),
-                       auto_stage_from_3d_vs_axial_truth=float((np.where(~ne, V.C.stage_of(t.d_auto3d), "T0")
+                       auto_stage_from_3d_vs_axial_truth=float((np.where(ne.to_numpy(), V.C.stage_of(t.d_auto3d), "T0")
                                                                 == V.C.stage_of(t.d_expert_ax)).mean()),
                        auto_stage_from_axial_vs_axial_truth=float(t.st_auto_ax.mean()),
                        auto_stage_from_3d_vs_3d_truth=float(t.st_auto.mean()),
