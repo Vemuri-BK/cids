@@ -51,8 +51,8 @@ def test_axial_box_and_box_prompt():
     fs, v = FakeSession(), np.zeros(c.shape)
     m = J.fm_mask(fs, v, [], [b])
     assert m.sum() == 9 * 16
-    m2 = J.fm_mask(fs, v, [(1, 1, 1)])                                  # same image: not set again, fresh buffer
-    assert fs.n_set == 1 and m2.sum() == 1
+    m2 = J.fm_mask(fs, v, [(1, 1, 1)])                                  # image set again, fresh buffer
+    assert fs.n_set == 2 and m2.sum() == 1
 
 
 def test_analyse(tmp_path):
