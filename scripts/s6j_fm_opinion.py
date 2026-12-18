@@ -140,7 +140,7 @@ def fm_mask(session, vol, points, boxes=()):
         session.add_point_interaction(tuple(int(v) for v in p), include_interaction=True)
     for b in boxes:
         session.add_bbox_interaction([[int(lo), int(hi)] for lo, hi in b], include_interaction=True)
-    m = session.target_buffer.clone().cpu().numpy() > 0
+    m = np.array(session.target_buffer.clone().cpu().numpy() > 0, dtype=bool, copy=True, order="C")
     session.reset_interactions()
     return m
 
@@ -153,6 +153,63 @@ def describe(m, gt, body, lr):
     ax = C.plane_diameters(comps[0], C.AXIAL_AXIS)[0] if comps else 0.0
     return dict(dice=A.dice(m, gt), volume_ml=r["volume_ml"], diameter_mm=r["diameter_mm"], axial_mm=ax,
                 t_stage=r["t_stage"], n_lesions=r["n_lesions"], side=r["side"])
+
+
+def append_row(path, row):
+    """Append one row aligned to the file's existing header (rows with fewer keys stay in their columns)."""
+    if path.exists():
+        cols = list(pd.read_csv(path, nrows=0).columns)
+        extra = [k for k in row if k not in cols]
+        if extra:
+            raise ValueError(f"{path.name}: new columns {extra}")
+        pd.DataFrame([{c: row.get(c, np.nan) for c in cols}]).to_csv(path, mode="a", header=False, index=False)
+    else:
+        pd.DataFrame([row]).to_csv(path, index=False)
+
+
+def fm_errors(out):
+    e = out / "fm_errors.csv"
+    return set(pd.read_csv(e).cache_id) if e.exists() else set()
+
+
+def fm_patient(sess, a, cid, split, path, lab_path, kept, cands, lr):
+    """All probes of one patient -> (row, candidate rows)."""
+    import s5a_answers as A
+    from cids.data.cache import load_case
+    img, gt = load_case(path); gt = gt > 0; body = img[1] > 0
+    vol = fm_input(img, a.fm_input)
+    lab = np.load(lab_path)["lab"]
+    auto = np.isin(lab, kept) if kept else np.zeros(gt.shape, bool)
+    pts = prompt_points(auto)
+    row = dict(cache_id=cid, split=split, n_prompts=len(pts))
+    if not pts:
+        row.update(fm_empty=1)
+    else:
+        t = time.time()
+        fm = fm_mask(sess, vol, pts)
+        row.update(fm_seconds=time.time() - t, fm_empty=int(not fm.any()), agree_dice=A.dice(auto, fm))
+        sep = fm if len(pts) == 1 else np.any([fm_mask(sess, vol, [p]) for p in pts], axis=0)
+        row.update(agree_dice_sep=A.dice(auto, sep))
+        for name, m in (("auto", auto), ("fm", fm), ("union", auto | fm), ("fmsep", sep)):
+            row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
+        # V2 probes (same scan in memory; V1 columns above unchanged)
+        t = time.time()
+        bx = fm_mask(sess, vol, [], [axial_box(c) for c in A.components(auto)])
+        row.update(box_seconds=time.time() - t, box_empty=int(not bx.any()), agree_dice_box=A.dice(auto, bx))
+        for name, m in (("box", bx), ("boxunion", auto | bx)):
+            row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
+    crow = []
+    for k in cands.get(cid, []):
+        c = lab == k
+        if not c.any():
+            continue
+        vc = c.sum()
+        f1 = fm_mask(sess, vol, [A.deepest_point(c)])
+        f2 = fm_mask(sess, vol, [], [axial_box(c)])
+        crow.append(dict(cache_id=cid, k=k, cand_ml=vc / 1000,
+                         cand_fm_agree_pt=A.dice(c, f1), cand_fm_logv_pt=abs(np.log((f1.sum() + 10) / (vc + 10))),
+                         cand_fm_agree_box=A.dice(c, f2), cand_fm_logv_box=abs(np.log((f2.sum() + 10) / (vc + 10)))))
+    return row, crow
 
 
 def step_fm(a, out):
@@ -195,42 +252,18 @@ def step_fm(a, out):
     print(f"S6j fm | {len(jobs)} patients to do ({len(done)} done)", flush=True)
     t0 = time.time()
     for i, (cid, split, path, lab_path, kept) in enumerate(jobs):
-        img, gt = load_case(path); gt = gt > 0; body = img[1] > 0
-        vol = fm_input(img, a.fm_input)
-        lab = np.load(lab_path)["lab"]
-        auto = np.isin(lab, kept) if kept else np.zeros(gt.shape, bool)
-        pts = prompt_points(auto)
-        row = dict(cache_id=cid, split=split, n_prompts=len(pts))
-        if not pts:
-            row.update(fm_empty=1)
-        else:
-            t = time.time()
-            fm = fm_mask(sess, vol, pts)
-            row.update(fm_seconds=time.time() - t, fm_empty=int(not fm.any()), agree_dice=A.dice(auto, fm))
-            sep = fm if len(pts) == 1 else np.any([fm_mask(sess, vol, [p]) for p in pts], axis=0)
-            row.update(agree_dice_sep=A.dice(auto, sep))
-            for name, m in (("auto", auto), ("fm", fm), ("union", auto | fm), ("fmsep", sep)):
-                row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
-            # V2 probes (same scan in memory; V1 columns above unchanged)
-            t = time.time()
-            bx = fm_mask(sess, vol, [], [axial_box(c) for c in A.components(auto)])
-            row.update(box_seconds=time.time() - t, box_empty=int(not bx.any()), agree_dice_box=A.dice(auto, bx))
-            for name, m in (("box", bx), ("boxunion", auto | bx)):
-                row.update({f"{name}_{k}": v for k, v in describe(m, gt, body, lr).items()})
-        crow = []
-        for k in cands.get(cid, []):
-            c = lab == k
-            if not c.any():
-                continue
-            vc = c.sum()
-            f1 = fm_mask(sess, vol, [A.deepest_point(c)])
-            f2 = fm_mask(sess, vol, [], [axial_box(c)])
-            crow.append(dict(cache_id=cid, k=k, cand_ml=vc / 1000,
-                             cand_fm_agree_pt=A.dice(c, f1), cand_fm_logv_pt=abs(np.log((f1.sum() + 10) / (vc + 10))),
-                             cand_fm_agree_box=A.dice(c, f2), cand_fm_logv_box=abs(np.log((f2.sum() + 10) / (vc + 10)))))
+        for attempt in (1, 2):                   # a one-off scipy failure (17 Dec, sub run) gets one fresh retry
+            try:
+                row, crow = fm_patient(sess, a, cid, split, path, lab_path, kept, cands, lr)
+                break
+            except Exception as e:                                      # noqa: BLE001
+                print(f"  {cid}: attempt {attempt} failed: {type(e).__name__}: {str(e)[:150]}", flush=True)
+                row, crow = dict(cache_id=cid, split=split, fm_empty=1), []
+                if attempt == 2:
+                    append_row(out / "fm_errors.csv", dict(cache_id=cid, split=split, error=f"{type(e).__name__}: {e}"[:300]))
         if crow:
             pd.DataFrame(crow).to_csv(fc, mode="a", header=not fc.exists(), index=False)
-        pd.DataFrame([row]).to_csv(f, mode="a", header=not f.exists(), index=False)
+        append_row(f, row)
         if (i + 1) % 50 == 0 or i + 1 == len(jobs):
             print(f"  {i + 1}/{len(jobs)} | {(time.time() - t0) / 60:.1f} min", flush=True)
     print(f"-> {f}")
@@ -297,7 +330,9 @@ def step_analyse(a, out):
     import s6e_voi_conformal as V
     import s6f_voi_diagnostics as F
     tabs, qcp, pred, folds = F.load(a)
-    fmm = pd.read_csv(out / "fm_measures.csv").drop_duplicates("cache_id")
+    fmm = pd.read_csv(out / "fm_measures.csv").drop_duplicates("cache_id", keep="last")
+    if fm_errors(out):
+        print("FM failed for:", sorted(fm_errors(out)), "(treated as no FM mask)")
     m5a = pd.read_csv(Path(a.s5a).expanduser() / "measures.csv")
     tta = pd.read_csv(Path(a.tta).expanduser()).drop_duplicates("cache_id").set_index("cache_id") if a.tta else None
     for s, t in tabs.items():
@@ -445,10 +480,13 @@ def step_analyse(a, out):
     print(f"-> {out}")
 
 
-def candidate_table(t, cf):
+def candidate_table(t, cf, err_ids=()):
     t = t.merge(cf[["cache_id", "k"] + CAND_RAW], on=["cache_id", "k"], how="left")
     real = t.k >= 0
     miss = t.loc[real, CAND_RAW].isna().any(axis=1)
+    if err_ids:
+        ok_err = t.loc[real].cache_id.isin(err_ids).to_numpy()
+        miss = miss & ~ok_err                    # failed patients: no FM features -> 0 (counted in the claims)
     if miss.any():
         raise SystemExit(f"fm_candidates.csv lacks {int(miss.sum())} candidates (e.g. "
                          f"{t.loc[real][miss.to_numpy()].cache_id.iloc[0]}): run --step fm")
@@ -469,11 +507,12 @@ def jury_fm(a, out):
     FB = list(C["finder_features"]) + RAD_ALL + K.REL2
     arms = {"B0_rad": FB, "B0_rad_fm": FB + CAND_FM}
     cf = pd.read_csv(out / "fm_candidates.csv").drop_duplicates(["cache_id", "k"], keep="last")
+    err_ids = fm_errors(out)
     s3k = Path(a.s3k).expanduser()
     pats = {}
     for split in ("train_oof", "val"):
         f = out / f"v2c_{split}_table.csv"
-        candidate_table(pd.read_csv(s3k / f"{split}_table.csv"), cf).to_csv(f, index=False)
+        candidate_table(pd.read_csv(s3k / f"{split}_table.csv"), cf, err_ids).to_csv(f, index=False)
         pats[split] = Jt.load_patients(f, FB + CAND_FM, C["forbidden_features"])
     folds = dict(pd.read_csv(Path(a.folds).expanduser())[["cache_id", "outer_fold"]].values)
     dec = {s: {n: {} for n in arms} for s in pats}
@@ -517,6 +556,7 @@ def jury_fm(a, out):
                             B0_rad_subset=S.mask_str(p, dec[split]["B0_rad"][p["cid"]]),
                             B0_rad_fm_subset=S.mask_str(p, dec[split]["B0_rad_fm"][p["cid"]])))
     pd.DataFrame(per).to_csv(out / "v2c_per_patient.csv", index=False)
+    res["fm_error_patients"] = sorted(err_ids)
     return res
 
 

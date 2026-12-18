@@ -129,3 +129,21 @@ def test_jury_fm_synthetic(tmp_path):
     assert tr["paired"]["mean_diff"] > 0.2 and tr["holds"]
     assert tr["candidate_auc"]["B0_rad_fm"] > tr["candidate_auc"]["B0_rad"]
     assert (out / "v2c_per_patient.csv").exists()
+
+
+def test_append_row_aligned(tmp_path):
+    f = tmp_path / "m.csv"
+    J.append_row(f, dict(cache_id="a", split="t", n_prompts=1, fm_seconds=0.3, fm_empty=0))
+    J.append_row(f, dict(cache_id="b", split="t", fm_empty=1))
+    d = pd.read_csv(f).set_index("cache_id")
+    assert d.loc["b", "fm_empty"] == 1 and np.isnan(d.loc["b", "fm_seconds"])
+
+
+def test_candidate_table_error_patients():
+    t = pd.DataFrame(dict(cache_id=["a", "a", "b"], k=[1, 2, 1]))
+    cf = pd.DataFrame(dict(cache_id=["a", "a"], k=[1, 2], **{c: [0.5, 0.2] for c in J.CAND_RAW}))
+    import pytest
+    with pytest.raises(SystemExit):
+        J.candidate_table(t, cf)
+    out = J.candidate_table(t, cf, {"b"})
+    assert out.loc[out.cache_id == "b", J.CAND_RAW].eq(0).all().all()
