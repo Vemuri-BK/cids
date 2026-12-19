@@ -2,6 +2,7 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -111,6 +112,11 @@ def test_answer_image_only_for_measurement_tools(tmp_path, monkeypatch):
     r = dict(BASE, cache_id="duke_1", auto_axial_slice=114)
     assert S.answer_image(a, r, "qc_status", tmp_path / "chat") is None
     assert S.answer_image(a, r, "out_of_scope", tmp_path / "chat") is None
-    assert S.answer_image(a, r, "full_report", tmp_path / "chat").exists()
+    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    monkeypatch.setattr(V, "_extras", lambda job: called.append(job) or plt.imsave(job[-1], np.zeros((20, 60))))
+    (tmp_path / "reports_clinical").mkdir(); (tmp_path / "reports_clinical" / "duke_1.txt").write_text(REPORT * 20)
+    a.s6l = str(tmp_path)
+    page = S.answer_image(a, r, "full_report", tmp_path / "chat")
+    assert page.name == "duke_1_full_report_page.png" and page.exists()
     fig = S.answer_image(a, r, "measure_size", tmp_path / "chat")
     assert fig.exists() and called[0][4] == [1, 3] and called[0][5] == 114

@@ -465,7 +465,32 @@ def answer_image(a, r, tool, out_dir):
     sl = r.get("auto_axial_slice", r.get("axial_slice", -1))
     slice_ = int(sl) if str(sl) not in ("", "nan", "None") else -1
     V._extras((cid, split, str(path), str(lab), kept, slice_, str(fig)))
+    if tool == "full_report":
+        fig = report_page(fig, (Path(a.s6l).expanduser() / "reports_clinical" / f"{cid}.txt").read_text(),
+                          out_dir / f"{cid}_full_report_page.png")
     return fig
+
+
+def report_page(img_png, text, out_png):
+    """One portrait page: the outline picture on top, the full report-v2 text below (text copied unchanged)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.image as mpimg
+    img = mpimg.imread(img_png)
+    import textwrap
+    lines = []
+    for l in text.rstrip("\n").split("\n"):        # wrap long lines, keeping their indent (words unchanged)
+        ind = " " * (len(l) - len(l.lstrip()))
+        lines += textwrap.wrap(l.strip(), 96, initial_indent=ind, subsequent_indent=ind + "  ") \
+            if l.strip() else [""]
+    fig = plt.figure(figsize=(8.27, 11.69))
+    ax = fig.add_axes([0.04, 0.70, 0.92, 0.28]); ax.imshow(img); ax.axis("off")
+    fs = min(7.6, 0.66 * 11.69 * 72 / (1.25 * max(len(lines), 1)))
+    fig.text(0.06, 0.685, "\n".join(lines), family="monospace", fontsize=fs, va="top", linespacing=1.25)
+    fig.savefig(out_png, dpi=150)
+    plt.close(fig)
+    return Path(out_png)
 
 
 def step_chat(a, out):
