@@ -41,9 +41,14 @@ def test_wrong_or_invented_answers_fail():
     assert not S.fact_ok("size", "The tumour is 41 mm.", o, False)
     assert S.unsupported_numbers("The tumour is 41 mm.", o, "How big?") == [41.0]
     assert S.fact_ok("size", "It measures 2.98 cm in 3D.", o, False)
-    assert not S.fact_ok("nodes", "The axillary nodes are not involved.", tb.call("not_assessed"), False)
+    assert not S.fact_ok("nodes", "The axillary nodes are not involved.", tb.call("out_of_scope"), False)
     assert not S.fact_ok("side", "It is in the left and right breast.", tb.call("side_and_components"), False)
     assert not S.fact_ok("size", "It is 29.8 mm.", tools(True).call("measure_size"), True)
+
+
+def test_clean_and_exclude():
+    assert S._clean(" The tumour is 29.8 mm.\nThe user wants...") == "The tumour is 29.8 mm."
+    assert S._clean("\n\n") == ""
 
 
 class Fake:
@@ -54,7 +59,7 @@ class Fake:
         return [0.0 if want in c else -5.0 for c in cands]
 
     def complete(self, msgs, prefix, max_new=90, stop="}", images=None):
-        return "The result is as reported."
+        return " The result is as reported.\nreasoning"
 
 
 def test_run_and_grade_end_to_end(tmp_path, monkeypatch):
@@ -67,11 +72,12 @@ def test_run_and_grade_end_to_end(tmp_path, monkeypatch):
             (s6l / "reports_clinical" / f"{r['cache_id']}.txt").write_text(
                 REPORT if r["n_comp"] else "TARGET NOT SEGMENTED - review required.")
     monkeypatch.setattr(S, "get_model", lambda a: Fake())
-    args = ["--out", str(tmp_path / "o"), "--s6l", str(s6l), "--s5d", str(tmp_path / "none"), "--n_val", "3"]
+    args = ["--out", str(tmp_path / "o"), "--s6l", str(s6l), "--s5d", str(tmp_path / "none"), "--n_val", "2", "--exclude", "v0"]
     S.main(["--step", "run"] + args)
     S.main(["--step", "grade"] + args)
     s = json.loads((tmp_path / "o" / "summary.json").read_text())
-    assert s["n_patients"] == 4 and s["tool_ok"] == 1.0 and s["P1"] and s["P2"]
+    assert s["n_patients"] == 3                      # v0 excluded below
+    assert "v0" not in set(pd.read_csv(tmp_path / "o" / "graded.csv").cache_id) and s["tool_ok"] == 1.0 and s["P1"] and s["P2"]
     assert (tmp_path / "o" / "assistant_rule.json").exists()
     g = pd.read_csv(tmp_path / "o" / "graded.csv")
-    assert len(g) == 4 * len(S.QUESTIONS)
+    assert len(g) == 3 * len(S.QUESTIONS) and (g.free == "The result is as reported.").all()

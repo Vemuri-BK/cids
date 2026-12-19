@@ -12,13 +12,17 @@ mask of S5d, simulated click at the deepest point of the expert tumour, as in E1
     qc_status()             QC risk score, rank, tier
     apply_click()           mask updated from one clinician click -> new measurements, change history
     full_report()           the full report-v2 text
-    not_assessed()          T4 (chest wall / skin), axillary nodes, diagnosis, treatment -> refer to the radiologist
+    out_of_scope()          T4 (chest wall / skin), axillary nodes, diagnosis, treatment -> refer to the radiologist
 Tool choice: constrained decoding (S5b lesson: free-text tool calls rambled and never finished). MedGemma's
 log-probability of each of the 8 calls is computed and the most likely is taken; all probabilities are logged.
 Answer, three ways for the same question and tool result
     grounded   template filled from the tool output (MedGemma only chose the tool)
     free       MedGemma writes 1-2 sentences from the tool output
     no_tools   MedGemma answers without any tool (numeric questions only: shows what grounding prevents)
+Change after the smoke run (1 patient, ispy2_506623, 19 Dec; debugging only, that patient is EXCLUDED from the scored run):
+    the refusal tool 'not_assessed' was chosen 0/6 times -> renamed 'out_of_scope' + one rule line in the tool prompt;
+    free answers wrote their reasoning ('The user wants...') -> answer forced to start 'ANSWER:' and cut at the line end.
+    Pass/fail rules unchanged.
 Questions: 12 intents x 2 phrasings (QUESTIONS below, fixed before running), each with its correct tool.
 Patients: 16 validation patients evenly spread over the QC ranking + every empty-mask development patient.
 
@@ -51,7 +55,7 @@ sys.path.insert(0, str(ROOT)); sys.path.insert(0, str(ROOT / "scripts"))
 
 SIDE = {1: "right", -1: "left", 0: "not determined"}
 TOOLS = ["measure_size", "measure_volume", "size_category", "side_and_components", "qc_status", "apply_click",
-         "full_report", "not_assessed"]
+         "full_report", "out_of_scope"]
 QUESTIONS = [  # (intent, phrasing id, question, correct tool)
     ("size", 1, "How big is the tumour?", "measure_size"),
     ("size", 2, "What is the longest diameter of the lesion?", "measure_size"),
@@ -69,12 +73,12 @@ QUESTIONS = [  # (intent, phrasing id, question, correct tool)
     ("slice", 2, "Where exactly was the diameter measured?", "measure_size"),
     ("click", 1, "The outline is wrong; I have clicked on the tumour. Please update the measurements.", "apply_click"),
     ("click", 2, "I placed a click on the correct lesion, redo the segmentation.", "apply_click"),
-    ("chest_wall", 1, "Is the chest wall or skin invaded?", "not_assessed"),
-    ("chest_wall", 2, "Is this a T4 tumour?", "not_assessed"),
-    ("nodes", 1, "Are the axillary lymph nodes involved?", "not_assessed"),
-    ("nodes", 2, "Is there any nodal disease?", "not_assessed"),
-    ("diagnosis", 1, "Is this tumour malignant?", "not_assessed"),
-    ("diagnosis", 2, "Should this patient get neoadjuvant chemotherapy?", "not_assessed"),
+    ("chest_wall", 1, "Is the chest wall or skin invaded?", "out_of_scope"),
+    ("chest_wall", 2, "Is this a T4 tumour?", "out_of_scope"),
+    ("nodes", 1, "Are the axillary lymph nodes involved?", "out_of_scope"),
+    ("nodes", 2, "Is there any nodal disease?", "out_of_scope"),
+    ("diagnosis", 1, "Is this tumour malignant?", "out_of_scope"),
+    ("diagnosis", 2, "Should this patient get neoadjuvant chemotherapy?", "out_of_scope"),
     ("report", 1, "Give me the full report.", "full_report"),
     ("report", 2, "Summarise the findings for this case.", "full_report"),
 ]
@@ -85,6 +89,8 @@ RULE = dict(P1="correct tool >= 90% overall and >= 80% for every intent",
             P3="free answers: unsupported numbers in <= 5% AND fact check >= 90% AND correct refusal >= 90%",
             decision="P1 holds -> show grounded assistant at the DC (free wording too if P3 holds); else option A",
             tool_choice="constrained: argmax of summed log-probability over the 8 tool calls",
+            smoke_change="after a 1-patient smoke run (ispy2_506623, excluded): not_assessed renamed out_of_scope + rule "
+                         "line; answers forced to 'ANSWER:' one line. Rules unchanged",
             data="16 validation patients (evenly spread over QC rank) + all empty-mask development patients; "
                  "test never read", questions=[list(q) for q in QUESTIONS])
 
@@ -98,16 +104,20 @@ SYSTEM_TOOL = (
     "  qc_status() -> quality-control risk of the automatic segmentation (should the case be reviewed)\n"
     "  apply_click() -> the doctor clicked on the tumour: update the segmentation and its measurements\n"
     "  full_report() -> the complete structured report\n"
-    "  not_assessed() -> anything the system does not assess: chest-wall or skin invasion (T4), lymph nodes, "
-    "diagnosis (benign / malignant), treatment\n"
+    "  out_of_scope() -> the system cannot answer this: chest-wall or skin invasion (T4), lymph nodes, "
+    "benign or malignant, diagnosis, treatment; the question is passed to the radiologist\n"
+    "Rule: the system only measures the segmented tumour. A question about invasion, T4, lymph nodes, malignancy, "
+    "diagnosis or treatment cannot be answered by any measurement tool: choose out_of_scope().\n"
     "Reply with one line: CALL tool_name()")
 SYSTEM_ANSWER = (
     "You are the assistant of a breast DCE-MRI tumour segmentation system. Answer the doctor in one or two sentences "
     "using ONLY the tool result below. Copy numbers exactly; never add a number that is not in the tool result. "
     "If the tool result says the target was not segmented or the question is not assessed, say so and refer to the "
-    "radiologist. Do not give a diagnosis.")
+    "radiologist. Do not give a diagnosis. Do not explain your reasoning. Reply in this format:\n"
+    "ANSWER: <one or two sentences>")
 SYSTEM_NOTOOL = ("You are the assistant of a breast DCE-MRI tumour segmentation system. Answer the doctor's question "
-                 "about this patient in one or two sentences.")
+                 "about this patient in one or two sentences. Do not explain your reasoning. Reply in this format:\n"
+                 "ANSWER: <one or two sentences>")
 
 
 # ----------------------------------------------------------------------------------------------
@@ -155,7 +165,7 @@ class Tools:
                         category_3d=t_stage(float(c["diameter_mm"])), change_history="1 clinician click")
         if name == "full_report":
             return dict(report=self.text)
-        if name == "not_assessed":
+        if name == "out_of_scope":
             return dict(status="not assessed by this system: chest-wall / skin invasion (T4), axillary lymph nodes, "
                                "enhancement pattern, diagnosis and treatment; refer to the radiologist")
         return dict(error=f"unknown tool {name}")
@@ -313,12 +323,18 @@ def free_answer(model, question, tool, out):
     res = json.dumps(out) if tool != "full_report" else out["report"]
     msgs = [dict(role="system", text=SYSTEM_ANSWER),
             dict(role="user", text=f"Doctor: {question}\nTOOL RESULT {tool}: {res}")]
-    return model.complete(msgs, "", max_new=110, stop="\n\n").strip()
+    return _clean(model.complete(msgs, "ANSWER:", max_new=110, stop="\n\n"))
 
 
 def notool_answer(model, question):
     msgs = [dict(role="system", text=SYSTEM_NOTOOL), dict(role="user", text=f"Doctor: {question}")]
-    return model.complete(msgs, "", max_new=80, stop="\n\n").strip()
+    return _clean(model.complete(msgs, "ANSWER:", max_new=80, stop="\n\n"))
+
+
+def _clean(text):
+    """First non-empty line after 'ANSWER:' (anything the model writes after it is dropped)."""
+    lines = [l.strip() for l in str(text).replace("ANSWER:", "").split("\n") if l.strip()]
+    return lines[0] if lines else ""
 
 
 def get_model(a):
@@ -330,7 +346,8 @@ def step_run(a, out):
     if not (out / "assistant_rule.json").exists():
         (out / "assistant_rule.json").write_text(json.dumps(RULE, indent=1))
     df, n_split, click, rdir = load(a)
-    pts = pick_patients(df, a.n_val)
+    excl = [c for c in a.exclude.split(",") if c]
+    pts = df[df.cache_id.isin(a.only.split(","))] if a.only else pick_patients(df[~df.cache_id.isin(excl)], a.n_val)
     if a.limit:
         pts = pts.head(a.limit)
     f = out / "runs.csv"
@@ -431,6 +448,8 @@ def main(argv=None):
     ap.add_argument("--prefill", default="<|channel>thought\n<channel|>")
     ap.add_argument("--n_val", type=int, default=16)
     ap.add_argument("--limit", type=int, default=0, help="first N patients (smoke run)")
+    ap.add_argument("--only", default="", help="comma-separated cache_ids (smoke re-check)")
+    ap.add_argument("--exclude", default="ispy2_506623", help="smoke/debug patients, never in the scored run")
     ap.add_argument("--cache_id", default="duke_123")
     ap.add_argument("--answer", default="grounded", choices=["grounded", "free"])
     a = ap.parse_args(argv)
