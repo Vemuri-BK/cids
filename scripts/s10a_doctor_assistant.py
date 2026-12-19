@@ -442,6 +442,32 @@ def step_heldout(a, out):
         print("\nmistakes:"); print(bad[["intent", "question", "tool", "p_gold", "p_chosen"]].round(3).to_string())
 
 
+IMAGE_TOOLS = {"measure_size", "measure_volume", "side_and_components", "apply_click"}
+
+
+def answer_image(a, r, tool, out_dir):
+    """Picture that goes with the answer: 3 axial slices with the automatic outline and the axial-diameter line
+    (same drawing as report v2). Drawn on demand from the saved mask; adds no numbers. Returns the PNG path or None."""
+    if tool not in IMAGE_TOOLS:
+        return None
+    import s6l_report_v2 as V
+    from cids.data.cache import find_cache_root
+    from cids.provenance import require_cases
+    split, cid = r["split"], r["cache_id"]
+    root = find_cache_root(str(Path(a.cache_root).expanduser()))
+    path = dict(require_cases(pd.read_csv(a.splits), Path(root), "train" if split == "train_oof" else "val"))[cid]
+    pp = pd.read_csv(Path(a.s3k).expanduser() / "per_patient.csv").set_index(["split", "cache_id"])
+    s = pp.loc[(split, cid), "B0_rad_subset"]
+    kept = [] if pd.isna(s) or str(s) == "" else [int(x) for x in str(s).split("+")]
+    lab = Path(a.train_cases if split == "train_oof" else a.val_cases).expanduser() / f"{cid}.npz"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig = out_dir / f"{cid}_{tool}.png"
+    sl = r.get("auto_axial_slice", r.get("axial_slice", -1))
+    slice_ = int(sl) if str(sl) not in ("", "nan", "None") else -1
+    V._extras((cid, split, str(path), str(lab), kept, slice_, str(fig)))
+    return fig
+
+
 def step_chat(a, out):
     df, n_split, click, rdir = load(a)
     r = df[df.cache_id == a.cache_id]
@@ -458,6 +484,15 @@ def step_chat(a, out):
         o = tb.call(tool)
         print(f"  [MedGemma -> CALL {tool}()  p = {probs[tool]:.2f}]")
         print("  Assistant: " + (grounded(tool, o) if a.answer == "grounded" else free_answer(model, q, tool, o)))
+        if not a.no_image:
+            try:
+                fig = answer_image(a, r.iloc[0].to_dict(), tool, out / "chat")
+                if fig:
+                    note = " (outline BEFORE the click; the clicked mask is not saved in this pilot)" \
+                        if tool == "apply_click" else ""
+                    print(f"  Image: {fig}{note}")
+            except Exception as e:                    # the answer stands without the picture
+                print(f"  (image not drawn: {type(e).__name__}: {e})")
 
 
 def main(argv=None):
@@ -477,6 +512,12 @@ def main(argv=None):
     ap.add_argument("--exclude", default="ispy2_506623", help="smoke/debug patients, never in the scored run")
     ap.add_argument("--cache_id", default="duke_123")
     ap.add_argument("--answer", default="grounded", choices=["grounded", "free"])
+    ap.add_argument("--no_image", action="store_true", help="chat: text answers only")
+    ap.add_argument("--cache_root", default="~/data")
+    ap.add_argument("--splits", default=str(ROOT / "configs" / "splits.csv"))
+    ap.add_argument("--s3k", default=str(ROOT / "outputs" / "s3k_radiomics"))
+    ap.add_argument("--train_cases", default=str(ROOT / "outputs" / "s3g_oof_masks" / "cases"))
+    ap.add_argument("--val_cases", default=str(ROOT / "outputs" / "s3f_jury_masks" / "s3f_jury" / "cases" / "cases"))
     a = ap.parse_args(argv)
     out = Path(a.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
     dict(run=step_run, grade=step_grade, heldout=step_heldout, chat=step_chat)[a.step](a, out)

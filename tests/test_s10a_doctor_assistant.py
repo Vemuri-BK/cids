@@ -93,3 +93,23 @@ def test_run_and_grade_end_to_end(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "o" / "heldout_summary.json").read_text())["P1_heldout"]
     g = pd.read_csv(tmp_path / "o" / "graded.csv")
     assert len(g) == 3 * len(S.QUESTIONS) and (g.free == "The result is as reported.").all()
+
+
+def test_answer_image_only_for_measurement_tools(tmp_path, monkeypatch):
+    import types
+    import s6l_report_v2 as V
+    import cids.data.cache as C
+    import cids.provenance as P
+    called = []
+    monkeypatch.setattr(V, "_extras", lambda job: called.append(job) or Path(job[-1]).write_text("png"))
+    monkeypatch.setattr(C, "find_cache_root", lambda p: str(tmp_path))
+    monkeypatch.setattr(P, "require_cases", lambda sp, root, s: [("duke_1", tmp_path / "duke_1.npz")])
+    pd.DataFrame(dict(split=["val"], cache_id=["duke_1"], B0_rad_subset=["1+3"])).to_csv(tmp_path / "per_patient.csv")
+    (tmp_path / "splits.csv").write_text("cache_id,split\nduke_1,val\n")
+    a = types.SimpleNamespace(cache_root=str(tmp_path), splits=str(tmp_path / "splits.csv"), s3k=str(tmp_path),
+                              train_cases=str(tmp_path), val_cases=str(tmp_path))
+    r = dict(BASE, cache_id="duke_1", auto_axial_slice=114)
+    assert S.answer_image(a, r, "qc_status", tmp_path / "chat") is None
+    assert S.answer_image(a, r, "out_of_scope", tmp_path / "chat") is None
+    fig = S.answer_image(a, r, "measure_size", tmp_path / "chat")
+    assert fig.exists() and called[0][4] == [1, 3] and called[0][5] == 114
