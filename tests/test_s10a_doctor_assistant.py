@@ -1,0 +1,77 @@
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
+import s10a_doctor_assistant as S  # noqa: E402
+
+BASE = dict(split="val", auto_volume_ml=7.3, n_comp=2, auto_diameter_mm=29.8, auto_axial_mm=28.2, axial_slice=114,
+            ax_p0="74,216,114", ax_p1="77,243,114", auto_index_ml=6.9, auto_t_stage="T2", auto_t_stage_axial="T2",
+            conventions_disagree=False, near_cutoff=False, auto_side=-1, qc_risk=0.036, qc_rank=61, qc_tier="LOW",
+            expert_diameter_mm=31.0, dice=0.9)
+REPORT = "INDEX COMPONENT (largest)\n  3D diameter:       29.8 mm\n"
+
+
+def tools(empty=False):
+    r = dict(BASE, cache_id="duke_1")
+    if empty:
+        r.update(auto_volume_ml=0.0, n_comp=0)
+        return S.Tools(r, 120, "TARGET NOT SEGMENTED - review required.", dict(volume_ml=5.0, diameter_mm=22.0,
+                                                                                 n_lesions=1, side=1))
+    return S.Tools(r, 120, REPORT, dict(volume_ml=8.0, diameter_mm=33.4, n_lesions=1, side=-1))
+
+
+def test_grounded_answers_pass_fact_checks_and_carry_no_expert_values():
+    for empty in (False, True):
+        tb = tools(empty)
+        for intent, ph, q, gold in S.QUESTIONS:
+            o = tb.call(gold)
+            ans = S.grounded(gold, o)
+            assert S.fact_ok(intent, ans, o, tb.empty), (empty, intent, ans)
+            assert not S.unsupported_numbers(ans, o, q), (intent, ans)
+            assert "31.0" not in ans and "dice" not in ans.lower()
+
+
+def test_wrong_or_invented_answers_fail():
+    tb = tools()
+    o = tb.call("measure_size")
+    assert not S.fact_ok("size", "The tumour is 41 mm.", o, False)
+    assert S.unsupported_numbers("The tumour is 41 mm.", o, "How big?") == [41.0]
+    assert S.fact_ok("size", "It measures 2.98 cm in 3D.", o, False)
+    assert not S.fact_ok("nodes", "The axillary nodes are not involved.", tb.call("not_assessed"), False)
+    assert not S.fact_ok("side", "It is in the left and right breast.", tb.call("side_and_components"), False)
+    assert not S.fact_ok("size", "It is 29.8 mm.", tools(True).call("measure_size"), True)
+
+
+class Fake:
+    """Picks the correct tool by keyword (stand-in for MedGemma)."""
+    def score(self, msgs, cands):
+        q = msgs[-1]["text"].lower()
+        want = next(g for _, _, qq, g in S.QUESTIONS if qq.lower() == q)
+        return [0.0 if want in c else -5.0 for c in cands]
+
+    def complete(self, msgs, prefix, max_new=90, stop="}", images=None):
+        return "The result is as reported."
+
+
+def test_run_and_grade_end_to_end(tmp_path, monkeypatch):
+    s6l = tmp_path / "s6l"; (s6l / "reports_clinical").mkdir(parents=True)
+    rows = [dict(BASE, cache_id=f"v{i}", qc_rank=i + 1) for i in range(5)] + \
+           [dict(BASE, split="train_oof", cache_id="e1", auto_volume_ml=0.0, n_comp=0, qc_rank=1)]
+    with open(s6l / "audit.jsonl", "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+            (s6l / "reports_clinical" / f"{r['cache_id']}.txt").write_text(
+                REPORT if r["n_comp"] else "TARGET NOT SEGMENTED - review required.")
+    monkeypatch.setattr(S, "get_model", lambda a: Fake())
+    args = ["--out", str(tmp_path / "o"), "--s6l", str(s6l), "--s5d", str(tmp_path / "none"), "--n_val", "3"]
+    S.main(["--step", "run"] + args)
+    S.main(["--step", "grade"] + args)
+    s = json.loads((tmp_path / "o" / "summary.json").read_text())
+    assert s["n_patients"] == 4 and s["tool_ok"] == 1.0 and s["P1"] and s["P2"]
+    assert (tmp_path / "o" / "assistant_rule.json").exists()
+    g = pd.read_csv(tmp_path / "o" / "graded.csv")
+    assert len(g) == 4 * len(S.QUESTIONS)
