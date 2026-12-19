@@ -23,3 +23,18 @@ def test_arms_and_metrics():
     assert l["dice"] == 0.0
     e = M.metrics(np.zeros_like(gt), gt)
     assert e["empty"] == 1 and np.isnan(e["hd95"])
+
+
+def test_summary_and_paired():
+    import pandas as pd
+    rows = []
+    for i in range(30):
+        for arm, d, h, e in (("raw", 0.6, 30.0, 0), ("largest", 0.5, 20.0, 0), ("jury", 0.8, 5.0, 0)):
+            rows.append(dict(backbone="nnunet", split="val", cache_id=f"c{i}", arm=arm, dice=d, jaccard=d / (2 - d),
+                             hd95=h if i else np.nan, nsd=0.5, empty=e if i else 1, pred_ml=1.0))
+    df = pd.DataFrame(rows)
+    sm = M.summarise(df)
+    assert set(sm.arm) == set(M.ARMS) and sm.set_index("arm").loc["jury", "empty"] == 1
+    cp = M.paired(df)
+    r = cp[(cp.comparison == "jury vs raw") & (cp.metric == "hd95")].iloc[0]
+    assert r.n == 29 and abs(r["diff"] + 25) < 1e-9

@@ -87,7 +87,7 @@ def summarise(df):
     for (b, s, arm), g in df.groupby(["backbone", "split", "arm"], sort=False):
         h = g.hd95.dropna()
         rows.append(dict(backbone=b, split=s, arm=arm, n=len(g), dice=g.dice.mean(), jaccard=g.jaccard.mean(),
-                         hd95_mean=h.mean(), hd95_median=h.median(), hd95_n=len(h), empty=int(g.empty.sum()),
+                         hd95_mean=h.mean(), hd95_median=h.median(), hd95_n=len(h), empty=int(g["empty"].sum()),
                          nsd_2mm=g.nsd.mean(), dice_lt_0_1=int((g.dice < 0.1).sum())))
     return pd.DataFrame(rows)
 
@@ -123,6 +123,7 @@ def main(argv=None):
     ap.add_argument("--out", default=str(ROOT / "outputs" / "s8a_mask_metrics"))
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0, help="patients per source (tests / smoke)")
+    ap.add_argument("--recompute", action="store_true")
     a = ap.parse_args(argv)
     out = Path(a.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
     sp = pd.read_csv(a.splits)
@@ -131,6 +132,7 @@ def main(argv=None):
     for split in ("train", "val"):
         cache.update(dict(require_cases(sp, Path(root), split)))        # never 'test'
     jobs, ref = [], {}
+    pre = out / "per_patient.csv"
     for b, s, pp, col, dcol, cdir in sources(a):
         pp = pp.head(a.limit) if a.limit else pp
         miss = [c for c in pp.cache_id if not (cdir.expanduser() / f"{c}.npz").exists()]
@@ -140,14 +142,19 @@ def main(argv=None):
             c = r.cache_id
             jobs.append((b, s, c, str(cache[c]), str(cdir.expanduser() / f"{c}.npz"), ids(getattr(r, col))))
             ref[(b, s, c)] = float(getattr(r, dcol))
-    print(f"S8a | {len(jobs)} patient x backbone x split jobs on {a.workers} workers", flush=True)
-    rows, t0 = [], time.time()
-    with ProcessPoolExecutor(a.workers) as ex:
-        for i, r in enumerate(ex.map(_job, jobs, chunksize=4), 1):
-            rows += r
-            if i % 200 == 0 or i == len(jobs):
-                print(f"  {i}/{len(jobs)} | {(time.time() - t0) / 60:.1f} min", flush=True)
-    df = pd.DataFrame(rows); df.to_csv(out / "per_patient.csv", index=False)
+    t0 = time.time()
+    if pre.exists() and not a.recompute and len(pd.read_csv(pre)) == len(jobs) * len(ARMS):
+        print(f"S8a | reusing {pre} ({len(jobs)} jobs already computed; --recompute to redo)", flush=True)
+        df = pd.read_csv(pre)
+    else:
+        print(f"S8a | {len(jobs)} patient x backbone x split jobs on {a.workers} workers", flush=True)
+        rows = []
+        with ProcessPoolExecutor(a.workers) as ex:
+            for i, r in enumerate(ex.map(_job, jobs, chunksize=4), 1):
+                rows += r
+                if i % 200 == 0 or i == len(jobs):
+                    print(f"  {i}/{len(jobs)} | {(time.time() - t0) / 60:.1f} min", flush=True)
+        df = pd.DataFrame(rows); df.to_csv(pre, index=False)
     j = df[df.arm == "jury"]
     par = max(abs(r.dice - ref[(r.backbone, r.split, r.cache_id)]) for r in j.itertuples())
     print(f"parity: jury Dice vs stored jury Dice, max |difference| {par:.2e}" + ("  OK" if par < 1e-6 else "  CHECK"))
