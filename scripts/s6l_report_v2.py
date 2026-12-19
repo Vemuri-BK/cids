@@ -139,7 +139,7 @@ def clinical_text(r, n_split, provenance):
               "INDEX COMPONENT (largest)",
               f"  3D diameter:     {r.auto_diameter_mm:6.1f} mm",
               f"  Axial diameter:  {r.auto_axial_mm:6.1f} mm   on axial slice {int(r.axial_slice)}",
-              f"                   endpoints (voxel x,y,z): ({r.ax_p0}) - ({r.ax_p1})",
+              f"                     endpoints (voxel x,y,z): ({r.ax_p0}) - ({r.ax_p1})",
               f"  Volume:          {r.auto_index_ml:6.1f} ml (index)   {r.auto_volume_ml:.1f} ml (all components)"]
         if int(r.n_comp) >= 2 and np.isfinite(r.total_extent_mm):
             L.append(f"  Total extent across all components: {r.total_extent_mm:.1f} mm")
@@ -161,12 +161,13 @@ def clinical_text(r, n_split, provenance):
 
 
 def provenance_for(split, a):
-    seg = ("SegResNet out-of-fold model (5 folds; this case was held out)" if split == "train_oof"
+    seg = ("SegResNet out-of-fold model (3 folds; this case was held out of its fold's training)" if split == "train_oof"
            else f"SegResNet ({Path(a.val_ckpt).name})")
     return [f"Segmenter: {seg}",
             "Candidate selection: radiomics jury (24 clues, gradient-boosted trees; S3k recipe)",
             "Quality control: QC risk model (S3n)",
-            "Preprocessing: pre- and first post-contrast images, each scaled to its 1st-99th percentile",
+            "Preprocessing: pre- and first post-contrast images, each scaled to its 1st-99th percentile; "
+            "the segmenter also sees their difference (post - pre)",
             "Report generator: deterministic rules (s6l_report_v2.py); no language model"]
 
 
