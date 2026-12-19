@@ -51,11 +51,21 @@ def test_clean_and_exclude():
     assert S._clean("\n\n") == ""
 
 
+HELD = pd.read_csv(ROOT / "configs" / "s10a_heldout_questions.csv")
+
+
+def test_heldout_file_is_valid_and_new():
+    assert len(HELD) == 72 and set(HELD.gold_tool) <= set(S.TOOLS)
+    assert HELD.groupby("intent").size().eq(6).all()
+    assert not set(HELD.question.str.lower()) & {q.lower() for _, _, q, _ in S.QUESTIONS}
+
+
 class Fake:
-    """Picks the correct tool by keyword (stand-in for MedGemma)."""
+    """Picks the correct tool by lookup (stand-in for MedGemma)."""
     def score(self, msgs, cands):
         q = msgs[-1]["text"].lower()
-        want = next(g for _, _, qq, g in S.QUESTIONS if qq.lower() == q)
+        table = {qq.lower(): g for _, _, qq, g in S.QUESTIONS} | dict(zip(HELD.question.str.lower(), HELD.gold_tool))
+        want = table[q]
         return [0.0 if want in c else -5.0 for c in cands]
 
     def complete(self, msgs, prefix, max_new=90, stop="}", images=None):
@@ -79,5 +89,7 @@ def test_run_and_grade_end_to_end(tmp_path, monkeypatch):
     assert s["n_patients"] == 3                      # v0 excluded below
     assert "v0" not in set(pd.read_csv(tmp_path / "o" / "graded.csv").cache_id) and s["tool_ok"] == 1.0 and s["P1"] and s["P2"]
     assert (tmp_path / "o" / "assistant_rule.json").exists()
+    S.main(["--step", "heldout", "--out", str(tmp_path / "o")])
+    assert json.loads((tmp_path / "o" / "heldout_summary.json").read_text())["P1_heldout"]
     g = pd.read_csv(tmp_path / "o" / "graded.csv")
     assert len(g) == 3 * len(S.QUESTIONS) and (g.free == "The result is as reported.").all()

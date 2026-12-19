@@ -36,6 +36,7 @@ Pre-registered pilot rule (assistant_rule.json, written before the first run)
 Steps (vlm env, GPU)
     python -u scripts/s10a_doctor_assistant.py --step run   --device cuda:0
     python -u scripts/s10a_doctor_assistant.py --step grade
+    python -u scripts/s10a_doctor_assistant.py --step heldout --device cuda:0   (new wordings, tool choice only)
     python -u scripts/s10a_doctor_assistant.py --step chat --cache_id duke_123      (live demo in the terminal)
 """
 from __future__ import annotations
@@ -418,6 +419,29 @@ def step_grade(a, out):
     print(f"-> {out / 'graded.csv'}, summary.json, examples.md")
 
 
+def step_heldout(a, out):
+    """Tool choice on NEW wordings written after the scored run (configs/s10a_heldout_questions.csv: 6 per intent,
+    incl. typos, abbreviations, clinical jargon). Tool choice does not depend on the patient, so each wording is
+    scored once. Same rule as P1 (>= 90% overall, >= 80% per intent). No tuning on these wordings."""
+    q = pd.read_csv(a.heldout)
+    model = get_model(a)
+    rows = []
+    for x in q.itertuples(index=False):
+        tool, probs = choose_tool(model, x.question)
+        rows.append(dict(intent=x.intent, question=x.question, gold_tool=x.gold_tool, tool=tool,
+                         p_gold=probs[x.gold_tool], p_chosen=probs[tool]))
+    r = pd.DataFrame(rows); r["tool_ok"] = r.tool == r.gold_tool
+    r.to_csv(out / "heldout_tools.csv", index=False)
+    by = r.groupby("intent").tool_ok.agg(["size", "mean"])
+    S = dict(n=int(len(r)), tool_ok=float(r.tool_ok.mean()), tool_ok_min_intent=float(by["mean"].min()),
+             P1_heldout=bool(r.tool_ok.mean() >= 0.90 and by["mean"].min() >= 0.80))
+    (out / "heldout_summary.json").write_text(json.dumps(S, indent=1))
+    print(by.round(3).to_string()); print(json.dumps(S, indent=1))
+    bad = r[~r.tool_ok]
+    if len(bad):
+        print("\nmistakes:"); print(bad[["intent", "question", "tool", "p_gold", "p_chosen"]].round(3).to_string())
+
+
 def step_chat(a, out):
     df, n_split, click, rdir = load(a)
     r = df[df.cache_id == a.cache_id]
@@ -438,7 +462,7 @@ def step_chat(a, out):
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--step", choices=["run", "grade", "chat"], required=True)
+    ap.add_argument("--step", choices=["run", "grade", "heldout", "chat"], required=True)
     ap.add_argument("--out", default=str(ROOT / "outputs" / "s10a_doctor_assistant"))
     ap.add_argument("--s6l", default=str(ROOT / "outputs" / "s6l_report_v2"))
     ap.add_argument("--s5d", default=str(ROOT / "outputs" / "s5d_rescue"))
@@ -447,6 +471,7 @@ def main(argv=None):
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--prefill", default="<|channel>thought\n<channel|>")
     ap.add_argument("--n_val", type=int, default=16)
+    ap.add_argument("--heldout", default=str(ROOT / "configs" / "s10a_heldout_questions.csv"))
     ap.add_argument("--limit", type=int, default=0, help="first N patients (smoke run)")
     ap.add_argument("--only", default="", help="comma-separated cache_ids (smoke re-check)")
     ap.add_argument("--exclude", default="ispy2_506623", help="smoke/debug patients, never in the scored run")
@@ -454,7 +479,7 @@ def main(argv=None):
     ap.add_argument("--answer", default="grounded", choices=["grounded", "free"])
     a = ap.parse_args(argv)
     out = Path(a.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
-    dict(run=step_run, grade=step_grade, chat=step_chat)[a.step](a, out)
+    dict(run=step_run, grade=step_grade, heldout=step_heldout, chat=step_chat)[a.step](a, out)
 
 
 if __name__ == "__main__":

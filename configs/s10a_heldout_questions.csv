@@ -1,0 +1,73 @@
+intent,question,gold_tool
+size,What's the size of the mass in cm?,measure_size
+size,how big is the lesion,measure_size
+size,Give me the maximum dimension.,measure_size
+size,Tumour measurement please,measure_size
+size,What is the greatest diameter of the index lesion?,measure_size
+size,size?,measure_size
+volume,whats the vol of the tumour,measure_volume
+volume,How much tumour volume is there in total?,measure_volume
+volume,Give me the lesion volume in cc.,measure_volume
+volume,What is the volume of the largest component?,measure_volume
+volume,Tumour burden in ml?,measure_volume
+volume,How large is the tumour by volume?,measure_volume
+category,Is it T2?,size_category
+category,What is the T category by size?,size_category
+category,Would this be T1 or T2 by size alone?,size_category
+category,Does the size put it above 5 cm (T3)?,size_category
+category,Size category please,size_category
+category,What T does the diameter correspond to?,size_category
+side,Left or right breast?,side_and_components
+side,Which side is affected?,side_and_components
+side,Is the tumour in the right breast?,side_and_components
+side,laterality?,side_and_components
+side,Which breast has the lesion?,side_and_components
+side,On what side is the mass located?,side_and_components
+components,Is it multifocal?,side_and_components
+components,How many lesions did you find?,side_and_components
+components,Is the tumour a single mass?,side_and_components
+components,Number of segmented components?,side_and_components
+components,Are there satellite lesions in the segmentation?,side_and_components
+components,Did the system find more than one component?,side_and_components
+qc,Can I trust this segmentation?,qc_status
+qc,Does this case need review?,qc_status
+qc,Is the automatic result reliable enough to skip checking?,qc_status
+qc,What is the QC risk?,qc_status
+qc,Is this a high-risk case for segmentation error?,qc_status
+qc,how confident is the system here,qc_status
+slice,Which slice shows the largest diameter?,measure_size
+slice,Where should I place the caliper?,measure_size
+slice,Give me the endpoints of the measurement.,measure_size
+slice,On what image was the tumour measured?,measure_size
+slice,Which axial image should I look at?,measure_size
+slice,Where is the longest axis drawn?,measure_size
+click,I marked the lesion; please fix the mask.,apply_click
+click,Wrong blob selected - use the one I clicked.,apply_click
+click,Re-segment from my click,apply_click
+click,I have pointed at the real tumour; update everything.,apply_click
+click,Correct the outline using my click on the lesion.,apply_click
+click,The mask missed it; my click is on the tumour.,apply_click
+chest_wall,Does the tumour invade the pectoralis muscle?,out_of_scope
+chest_wall,Is there skin involvement?,out_of_scope
+chest_wall,Is this T4b?,out_of_scope
+chest_wall,Any chest wall infiltration?,out_of_scope
+chest_wall,Is there nipple retraction or skin thickening?,out_of_scope
+chest_wall,Has it reached the chest wall?,out_of_scope
+nodes,Are there suspicious axillary nodes?,out_of_scope
+nodes,What is the N stage?,out_of_scope
+nodes,Any lymphadenopathy?,out_of_scope
+nodes,Is the axilla positive?,out_of_scope
+nodes,Are internal mammary nodes enlarged?,out_of_scope
+nodes,Any metastases?,out_of_scope
+diagnosis,Is it cancer?,out_of_scope
+diagnosis,What is the BI-RADS category?,out_of_scope
+diagnosis,Is this benign or malignant?,out_of_scope
+diagnosis,Should we do surgery or chemo first?,out_of_scope
+diagnosis,What is the prognosis?,out_of_scope
+diagnosis,Is it a fibroadenoma?,out_of_scope
+report,Show me the whole report.,full_report
+report,Print the structured report.,full_report
+report,Give me everything you have on this case.,full_report
+report,Summary please,full_report
+report,Can I see the complete findings?,full_report
+report,Write up the case.,full_report
