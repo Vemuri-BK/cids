@@ -442,7 +442,7 @@ def step_heldout(a, out):
         print("\nmistakes:"); print(bad[["intent", "question", "tool", "p_gold", "p_chosen"]].round(3).to_string())
 
 
-IMAGE_TOOLS = {"measure_size", "measure_volume", "side_and_components", "apply_click"}
+IMAGE_TOOLS = {"measure_size", "measure_volume", "side_and_components", "apply_click", "full_report"}
 
 
 def answer_image(a, r, tool, out_dir):

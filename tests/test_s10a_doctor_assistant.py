@@ -111,5 +111,6 @@ def test_answer_image_only_for_measurement_tools(tmp_path, monkeypatch):
     r = dict(BASE, cache_id="duke_1", auto_axial_slice=114)
     assert S.answer_image(a, r, "qc_status", tmp_path / "chat") is None
     assert S.answer_image(a, r, "out_of_scope", tmp_path / "chat") is None
+    assert S.answer_image(a, r, "full_report", tmp_path / "chat").exists()
     fig = S.answer_image(a, r, "measure_size", tmp_path / "chat")
     assert fig.exists() and called[0][4] == [1, 3] and called[0][5] == 114
