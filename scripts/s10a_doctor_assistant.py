@@ -3,8 +3,9 @@
 MedGemma does NOT segment, measure or decide anything clinical. It reads the doctor's question and picks one of our
 deterministic tools; every number comes from the tool. The pipeline itself is unchanged (report v2 = S6l).
 
-Tools (outputs are the S6l report-v2 fields of the automatic mask; the click tool is the Version 1 one-click rescue
-mask of S5d, simulated click at the deepest point of the expert tumour, as in E1a)
+Tools (outputs are the S6l report-v2 fields of the automatic mask; the click tool follows the final one-click rule
+E1a: simulated click at the deepest point of the expert tumour, the SegResNet blob within 5 mm, else nnInteractive
+(--click_rule 5mm, default since 24 Dec); --click_rule v1 reproduces the DC run (Version 1 rescue mask of S5d))
     measure_size()          3D diameter, axial diameter, its slice and endpoints
     measure_volume()        index and total volume
     size_category()         size-based category by both conventions, near-cut-off flag
@@ -285,14 +286,43 @@ def load(a):
     df = pd.DataFrame(rows)
     df = df[df.split != "test"]
     n_split = df.split.value_counts().to_dict()
-    click = {}
-    f = Path(a.s5d).expanduser() / "rescue_measures.csv"
-    if f.exists():
-        r = pd.read_csv(f)
-        for x in r[r["mask"] == "v1_rescue"].itertuples(index=False):
-            click[(x.split, x.cache_id)] = dict(volume_ml=x.volume_ml, diameter_mm=x.diameter_mm,
-                                                n_lesions=x.n_lesions, side=x.side)
+    click = load_click(a)
     return df, n_split, click, d6 / "reports_clinical"
+
+
+def load_click(a):
+    """(split, cache_id) -> measurements after one clinician click.
+    5mm (default, the final rule E1a): click within 5 mm of a SegResNet candidate -> that blob (S5a 'click' row);
+         otherwise the saved nnInteractive one-click mask (S5m nni_post1); neither -> no entry ('click tool
+         unavailable'). Both measured with S5a answers() (largest-component 3D diameter).
+    v1 (the DC run): the Version 1 rescue mask of S5d."""
+    keep = ["volume_ml", "diameter_mm", "n_lesions", "side"]
+    click = {}
+    if getattr(a, "click_rule", "5mm") == "v1":
+        f = Path(a.s5d).expanduser() / "rescue_measures.csv"
+        if f.exists():
+            r = pd.read_csv(f)
+            for x in r[r["mask"] == "v1_rescue"].itertuples(index=False):
+                click[(x.split, x.cache_id)] = {k: getattr(x, k) for k in keep}
+        return click
+    f3, fa = Path(a.s3v).expanduser(), Path(a.s5a_measures).expanduser()
+    if not (f3.exists() and fa.exists()):
+        print(f"click rule 5mm: {f3.name} / {fa.name} not found -> click tool unavailable for every patient",
+              flush=True)
+        return click
+    oc = pd.read_csv(f3)
+    oc = oc[oc.click == "deep"].drop_duplicates(["split", "cache_id"]).set_index(["split", "cache_id"]).cn_dist_mm
+    m = pd.read_csv(fa)
+    cn = m[m["mask"] == "click"].drop_duplicates(["split", "cache_id"]).set_index(["split", "cache_id"])
+    f = Path(a.s5m).expanduser()
+    nn = pd.read_csv(f) if f.exists() else pd.DataFrame(columns=["split", "cache_id", "mask"] + keep)
+    nn = nn[nn["mask"] == "nni_post1"].drop_duplicates(["split", "cache_id"]).set_index(["split", "cache_id"])
+    for key, d in oc.items():
+        if np.isfinite(d) and d <= 5.0 and key in cn.index:
+            click[key] = {k: cn.loc[key, k] for k in keep}
+        elif key in nn.index:
+            click[key] = {k: nn.loc[key, k] for k in keep}
+    return click
 
 
 def pick_patients(df, n_val):
@@ -526,6 +556,11 @@ def main(argv=None):
     ap.add_argument("--out", default=str(ROOT / "outputs" / "s10a_doctor_assistant"))
     ap.add_argument("--s6l", default=str(ROOT / "outputs" / "s6l_report_v2"))
     ap.add_argument("--s5d", default=str(ROOT / "outputs" / "s5d_rescue"))
+    ap.add_argument("--click_rule", default="5mm", choices=["5mm", "v1"],
+                    help="5mm: final 5 mm + nnInteractive rule (default); v1: the DC run's Version 1 rescue")
+    ap.add_argument("--s3v", default=str(ROOT / "outputs" / "s3v_review_agent_oof" / "outcomes.csv"))
+    ap.add_argument("--s5a_measures", default=str(ROOT / "outputs" / "s5a_answers" / "measures.csv"))
+    ap.add_argument("--s5m", default=str(ROOT / "outputs" / "s5m_click_baselines" / "click_measures_nni.csv"))
     ap.add_argument("--model", default="google/medgemma-2-E4B-it")
     ap.add_argument("--quant", default="bf16", choices=["4bit", "bf16"])
     ap.add_argument("--device", default="cuda:0")

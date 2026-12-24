@@ -120,3 +120,25 @@ def test_answer_image_only_for_measurement_tools(tmp_path, monkeypatch):
     assert page.name == "duke_1_full_report_page.png" and page.exists()
     fig = S.answer_image(a, r, "measure_size", tmp_path / "chat")
     assert fig.exists() and called[0][4] == [1, 3] and called[0][5] == 114
+
+
+def test_load_click_5mm_rule(tmp_path):
+    import argparse
+    pd.DataFrame([dict(split="val", cache_id="a", click="deep", cn_dist_mm=0.0),
+                  dict(split="val", cache_id="b", click="deep", cn_dist_mm=9.0),
+                  dict(split="val", cache_id="c", click="deep", cn_dist_mm=12.0),
+                  dict(split="val", cache_id="a", click="offset", cn_dist_mm=99.0)]).to_csv(tmp_path / "s3v.csv",
+                                                                                             index=False)
+    pd.DataFrame([dict(split="val", cache_id="a", mask="click", volume_ml=5.0, diameter_mm=30.0, n_lesions=1, side=1),
+                  dict(split="val", cache_id="b", mask="click", volume_ml=1.0, diameter_mm=9.0, n_lesions=1, side=1)]
+                 ).to_csv(tmp_path / "m.csv", index=False)
+    pd.DataFrame([dict(split="val", cache_id="b", mask="nni_post1", volume_ml=6.0, diameter_mm=31.0, n_lesions=1,
+                       side=-1)]).to_csv(tmp_path / "nni.csv", index=False)
+    a = argparse.Namespace(click_rule="5mm", s3v=str(tmp_path / "s3v.csv"), s5a_measures=str(tmp_path / "m.csv"),
+                           s5m=str(tmp_path / "nni.csv"), s5d=str(tmp_path))
+    c = S.load_click(a)
+    assert c[("val", "a")]["diameter_mm"] == 30.0                  # Cn within 5 mm
+    assert c[("val", "b")]["diameter_mm"] == 31.0 and c[("val", "b")]["side"] == -1   # far -> nnInteractive
+    assert ("val", "c") not in c                                    # far, no nnInteractive -> unavailable
+    a.click_rule = "v1"
+    assert S.load_click(a) == {}                                    # no S5d file here
