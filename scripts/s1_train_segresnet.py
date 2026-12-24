@@ -139,6 +139,8 @@ def main():
                          "out-of-fold run, or val,test); default test")
     ap.add_argument("--save_prob", action="store_true", help="also save the probability map (uint8, prob*255)")
     ap.add_argument("--no_amp", action="store_true")
+    ap.add_argument("--arch", choices=["segresnet", "swinunetr"], default="segresnet",
+                    help="segmenter; swinunetr = MONAI SwinUNETR (feature size 48, gradient checkpointing), image-only")
     a = ap.parse_args()
     a.amp = (not a.no_amp) and DEV == "cuda"
     t_start = time.time()
@@ -174,7 +176,17 @@ def main():
         from cids.text.encoder import TextEncoder
         text_enc = TextEncoder(device=DEV)
 
-    model = TextSegResNet(text=(a.text == "on"), text_dim=(text_enc.dim if text_enc else 768)).to(DEV)
+    if a.arch == "swinunetr":
+        if a.text == "on":
+            raise SystemExit("--arch swinunetr supports --text off only")
+        from monai.networks.nets import SwinUNETR
+        kw = dict(in_channels=3, out_channels=1, feature_size=48, use_checkpoint=True)
+        try:
+            model = SwinUNETR(img_size=(a.patch,) * 3, **kw).to(DEV)      # older MONAI needs img_size
+        except TypeError:
+            model = SwinUNETR(**kw).to(DEV)                                 # newer MONAI dropped it
+    else:
+        model = TextSegResNet(text=(a.text == "on"), text_dim=(text_enc.dim if text_enc else 768)).to(DEV)
     print(f"model params: {sum(p.numel() for p in model.parameters()) / 1e6:.2f}M")
     from monai.losses import DiceCELoss
     loss_fn = DiceCELoss(sigmoid=True, squared_pred=True, smooth_nr=1e-5, smooth_dr=1e-5)
