@@ -22,7 +22,11 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[1]
 COL = {"current": "#7f8c8d", "D": "#2e86c1", "dual_max": "#c0392b", "none": "#bbbbbb", "random": "#d5d8dc"}
-LAB = {"current": "current QC", "D": "Model D", "dual_max": "dual-risk QC"}
+LAB = {"current": "current QC", "D": "rejection-aware QC", "dual_max": "dual-risk QC"}
+SEL = {"keep_all": "keep all blobs", "largest": "largest blob", "rel20": "blobs >= 20% of largest",
+       "highest_prob": "most confident blob", "prob_x_volume": "confidence x volume", "lr_finder": "LR, 7 SegResNet clues",
+       "B0": "jury, 7 SegResNet clues", "lr_all": "LR, 24 clues", "B0_rad": "radiomics jury (ours)",
+       "perfect": "perfect selection"}
 
 
 def _plt():
@@ -72,6 +76,8 @@ def fig_jury_threshold(a, out, plt):
     ax2.set_ylabel("mean Dice", color="#2e86c1")
     ax2.set_ylim(0.70, 0.80)
     ax2.spines["top"].set_visible(False)
+    ax.axvline(0.40, color="grey", ls="--", lw=0.8)
+    ax.text(0.405, g.fail01.max() - 2, "frozen 0.40", fontsize=6, color="grey")
     if len(ref):
         ax.axhline(float(ref.fail01.iloc[0]), color="#c0392b", ls=":", lw=1)
         ax.text(g.t.min(), float(ref.fail01.iloc[0]) + 0.8, "per-fold thresholds", fontsize=7, color="#c0392b")
@@ -84,8 +90,10 @@ def fig_click_caliper(a, out, plt):
     fig, ax = plt.subplots(figsize=(4.6, 3.6))
     none = float(s[s.help == "none"].cat_ok.iloc[0])
     ax.axhline(none, color=COL["none"], ls="--", lw=1, label="no help")
-    for qu, ls in (("current", "-"), ("dual_max", "-")):
+    for qu, ls in (("current", "-"), ("D", "-")):
         g = s[s.queue == qu]
+        if g.empty:
+            continue
         click = float(g[g.help == "click"].cat_ok.iloc[0])
         ax.axhline(click, color=COL[qu], ls=":", lw=1)
         for ty, mk in (("caliper 2D", "o"), ("caliper 3D", "s")):
@@ -102,14 +110,33 @@ def fig_click_caliper(a, out, plt):
 def fig_subgroups(a, out, plt):
     d = pd.read_csv(a.subgroups)
     d = d[d.group != "mask quality"].reset_index(drop=True)
-    lab = [f"{l} (n={n})" if g != "all" else f"all (n={n})" for g, l, n in zip(d.group, d.level, d.n)]
-    y = np.arange(len(d))[::-1]
-    fig, ax = plt.subplots(figsize=(4.2, 0.28 * len(d) + 0.8))
-    ax.errorbar(d.jury_minus_largest, y, xerr=[d.jury_minus_largest - d.jml_lo, d.jml_hi - d.jury_minus_largest],
-                fmt="o", ms=3, color="#2e86c1", ecolor="#2e86c1", capsize=2)
+    head = {"source collection": "Source collection", "expert size": "Expert size category",
+            "expert lesions": "Expert lesions"}
+    rows, last = [], None
+    for r in d.itertuples():
+        if r.group != "all" and r.group != last:
+            rows.append(("hdr", head.get(r.group, r.group)))
+        last = r.group
+        lab = f"all patients (n={r.n})" if r.group == "all" else f"   {r.level} (n={r.n})" + (" *" if r.n < 20 else "")
+        rows.append(("row", lab, r.jury_minus_largest, r.jml_lo, r.jml_hi))
+    y = np.arange(len(rows))[::-1]
+    fig, ax = plt.subplots(figsize=(4.4, 0.27 * len(rows) + 0.9))
+    labels = []
+    for yy, r in zip(y, rows):
+        if r[0] == "hdr":
+            labels.append(r[1])
+            continue
+        _, lab, m, lo, hi = r
+        ax.errorbar(m, yy, xerr=[[m - lo], [hi - m]], fmt="o", ms=3, color="#2e86c1", capsize=2)
+        labels.append(lab)
     ax.axvline(0, color="grey", lw=0.8)
-    ax.set_yticks(y); ax.set_yticklabels(lab, fontsize=7)
-    ax.set_xlabel("jury - largest blob, mean Dice (95% CI)")
+    ax.set_yticks(y); ax.set_yticklabels(labels, fontsize=7)
+    for t, r in zip(ax.get_yticklabels(), rows):
+        if r[0] == "hdr":
+            t.set_fontweight("bold")
+    ax.set_xlabel("radiomics jury - largest blob, mean Dice (95% CI)")
+    if any(r[0] == "row" and r[1].endswith("*") for r in rows):
+        ax.text(1.0, 1.01, "* fewer than 20 patients", transform=ax.transAxes, ha="right", va="bottom", fontsize=6)
     save(fig, out, "fig_subgroups")
 
 
@@ -118,9 +145,10 @@ def fig_selection(a, out, plt):
     fig, ax = plt.subplots(figsize=(4.6, 3.0))
     colors = ["#c0392b" if x == "B0_rad" else ("#7dcea0" if x == "perfect" else "#85929e") for x in s.arm]
     ax.scatter(s.fail01, s.mean_dice, c=colors, s=18)
-    off = {"B0_rad": (-8, 6), "lr_all": (4, -8), "largest": (4, -9), "prob_x_volume": (-10, 6)}
+    off = {"B0_rad": (-30, 6), "lr_all": (4, -8), "largest": (-20, -10), "prob_x_volume": (-40, 6), "B0": (4, -8),
+           "highest_prob": (-30, 6)}
     for r in s.itertuples():
-        ax.annotate("jury (ours)" if r.arm == "B0_rad" else r.arm, (r.fail01, r.mean_dice), fontsize=6,
+        ax.annotate(SEL.get(r.arm, r.arm), (r.fail01, r.mean_dice), fontsize=6,
                     xytext=off.get(r.arm, (3, 2)), textcoords="offset points")
     ax.set_xlabel("complete failures (Dice < 0.1)")
     ax.set_ylabel("mean Dice")
