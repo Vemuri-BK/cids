@@ -28,6 +28,11 @@ train 1,080)
 Usage (server, vlm env)
     python -u scripts/s6k_nnunet_oof_jury.py --step candidates --cache_root ~/data --workers 16
     python -u scripts/s6k_nnunet_oof_jury.py --step jury
+B1 (ResEnc-M out-of-fold, 24 Dec): same script, other predictions, validation = S6a resenc1000
+    python -u scripts/s6k_nnunet_oof_jury.py --step candidates --cache_root ~/data --workers 16 \
+        --nnunet ~/nnunet/results/Dataset501_MAMAMIA3ch/nnUNetTrainer_250epochs__nnUNetResEncUNetMPlans__3d_fullres \
+        --out ~/CIDS/outputs/s6k_resenc_oof_jury
+    python -u scripts/s6k_nnunet_oof_jury.py --step jury --val_name resenc1000 --out ~/CIDS/outputs/s6k_resenc_oof_jury
 """
 from __future__ import annotations
 
@@ -143,13 +148,13 @@ def step_jury(a, out):
     for name, pool in (("transfer", seg), ("refit", nnu)):
         arm, model, t, _ = K.fit_arm(name, FB, pool, C, C["seed"])
         fitted[name] = (arm, model, t)
-    val = J.load_patients(s6a / "nnunet1000_table.csv", FB, C["forbidden_features"])
-    raw_va = pd.read_csv(s6a / "nnunet1000_raw.csv").set_index("cache_id").raw_dice
+    val = J.load_patients(s6a / f"{a.val_name}_table.csv", FB, C["forbidden_features"])
+    raw_va = pd.read_csv(s6a / f"{a.val_name}_raw.csv").set_index("cache_id").raw_dice
     score("val", val, fitted, raw_va)
     df = pd.DataFrame(rows)
     if not a.no_parity:
         ref = pd.read_csv(s6a / "per_patient_subsets.csv")
-        ref = ref[ref.backbone == "nnunet1000"].set_index("cache_id").B0_rad_dice
+        ref = ref[ref.backbone == a.val_name].set_index("cache_id").B0_rad_dice
         v = df[df.split == "val"].set_index("cache_id")
         worst = float((v.transfer_dice - ref.reindex(v.index)).abs().max())
         if not worst <= 1e-6:
@@ -208,6 +213,8 @@ def main(argv=None):
     ap.add_argument("--splits", default=str(ROOT / "configs" / "splits.csv"))
     ap.add_argument("--folds", default=str(ROOT / "outputs" / "s3k_radiomics" / "folds.csv"))
     ap.add_argument("--nnunet", default=NNU)
+    ap.add_argument("--val_name", default="nnunet1000",
+                    help="S6a validation backbone table (nnunet1000; resenc1000 for the ResEnc out-of-fold run, B1)")
     ap.add_argument("--s3k", default=str(ROOT / "outputs" / "s3k_radiomics"))
     ap.add_argument("--s6a", default=str(ROOT / "outputs" / "s6a_jury_plugin"))
     ap.add_argument("--config", default=str(ROOT / "configs" / "s3i_subset_jury.json"))
