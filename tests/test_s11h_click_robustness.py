@@ -73,3 +73,47 @@ def test_analyse(tmp_path):
     assert s.loc[("current", "off10", "pessimistic"), "fail01"] == 5
     v = json.loads((out / "verdict.json").read_text())
     assert v["R1_holds"] and v["R2_holds"] and v["needs_gpu_patients"] == 2
+
+
+def test_clicks_step_parity_and_resume(tmp_path, monkeypatch):
+    import types
+    shape = (30, 30, 30)
+    gt = _ball(shape, (12, 12, 12), 5)
+    lab = np.zeros(shape, np.int16)
+    lab[_ball(shape, (12, 12, 12), 4)] = 1
+    lab[_ball(shape, (25, 25, 25), 3)] = 2
+    cases, s3v, q = {}, [], []
+    (tmp_path / "cases").mkdir()
+    for i in range(7):
+        c = f"p{i}"
+        np.savez(tmp_path / "cases" / f"{c}.npz", lab=lab)
+        cases[c] = tmp_path / f"{c}.img"
+        s3v.append(dict(split="train_oof", cache_id=c, click="deep", click_xyz="[12, 12, 12]",
+                        Cn_dice=H.dice(lab == 1, gt)))
+        q.append(dict(cache_id=c, current=1, D=0, dual_max=0))
+    pd.DataFrame(s3v).to_csv(tmp_path / "s3v.csv", index=False)
+    pd.DataFrame(q).to_csv(tmp_path / "q.csv", index=False)
+    pd.DataFrame(dict(cache_id=list(cases), split="train", official="train")).to_csv(tmp_path / "sp.csv",
+                                                                                     index=False)
+    calls = []
+    cache = types.ModuleType("cids.data.cache")
+    cache.find_cache_root = lambda r: tmp_path
+    cache.load_case = lambda p: (calls.append(p), (None, gt.astype(np.uint8)))[1]
+    prov = types.ModuleType("cids.provenance")
+    prov.require_cases = lambda sp, root, split: list(cases.items())
+    for name, mod in (("cids", types.ModuleType("cids")), ("cids.data", types.ModuleType("cids.data")),
+                      ("cids.data.cache", cache), ("cids.provenance", prov)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    out = tmp_path / "o"
+    args = ["--step", "clicks", "--s3v", str(tmp_path / "s3v.csv"), "--queues", str(tmp_path / "q.csv"),
+            "--splits", str(tmp_path / "sp.csv"), "--train_cases", str(tmp_path / "cases"), "--out", str(out)]
+    out.mkdir()
+    first = pd.DataFrame([dict(cache_id="p0", variant="deep", rep=0, click_xyz="[12, 12, 12]", inside=1, cn_k=1,
+                               cn_dist_mm=0.0, cn_dice=0.5, cn_ml=0.2, cn_diam=9.0, cn_touch=1)])
+    first.to_csv(out / "clicks.partial.csv", index=False)
+    H.main(args)
+    ck = pd.read_csv(out / "clicks.csv")
+    assert len(calls) == 6 and not (out / "clicks.partial.csv").exists()     # p0 resumed, not reloaded
+    assert len(ck[ck.cache_id == "p1"]) == 1 + 5 * (len(H.VARIANTS) - 1)
+    d = ck[(ck.variant == "deep") & (ck.cache_id == "p1")].iloc[0]
+    assert d.cn_k == 1 and d.cn_dist_mm == 0 and d.cn_touch == 1

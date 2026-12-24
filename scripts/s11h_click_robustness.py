@@ -23,10 +23,11 @@ Pre-registered (decision_rule.json, written before any S11H metric):
     R1 robust: for each queue, Dice < 0.1 at off5 (pessimistic) <= deep + 5
     R2 ordering kept: dual_max Dice < 0.1 <= current at every variant (pessimistic)
 Steps
-    --step clicks   needs the cache + S3g case maps (CPU, ~10-20 min): clicks.csv
+    --step clicks   needs the cache + S3g case maps (CPU, ~10-20 min): clicks.csv; resumable
+                    (clicks.partial.csv every 5 patients); run with OMP_NUM_THREADS=1 (as S5a)
     --step analyse  pandas only: summary.csv, needs_gpu.csv, verdict.json
 Usage (server, cids env)
-    python -u scripts/s11h_click_robustness.py --step clicks --cache_root ~/data
+    OMP_NUM_THREADS=1 python -u scripts/s11h_click_robustness.py --step clicks --cache_root ~/data
     python -u scripts/s11h_click_robustness.py --step analyse
 """
 from __future__ import annotations
@@ -99,11 +100,24 @@ def dice(m, g):
     return 0.0 if s == 0 else 2.0 * int((m & g).sum()) / s
 
 
-def click_row(lab, gt, p):
+def candidate_stats(lab, gt):
+    """Per candidate k (computed once per patient): Dice, ml, diameter (S5a Feret), touches the tumour."""
+    out = {}
+    for k in np.unique(lab[lab > 0]).astype(int):
+        m = lab == k
+        out[k] = dict(cn_dice=dice(m, gt), cn_ml=float(m.sum()) / 1000, cn_diam=A.feret_diameter(m),
+                      cn_touch=int(bool((m & gt).any())))
+    return out
+
+
+def click_row(lab, gt, p, stats=None):
+    stats = candidate_stats(lab, gt) if stats is None else stats
     cn, dist = nearest_blob(lab, p)
-    return dict(inside=int(bool(gt[tuple(p)])), cn_dist_mm=dist, cn_dice=dice(cn, gt),
-                cn_ml=float(cn.sum()) / 1000, cn_diam=A.feret_diameter(cn) if cn.any() else np.nan,
-                cn_touch=int(bool((cn & gt).any())))
+    if not cn.any():
+        return dict(inside=int(bool(gt[tuple(p)])), cn_k=0, cn_dist_mm=np.nan, cn_dice=0.0, cn_ml=0.0,
+                    cn_diam=np.nan, cn_touch=0)
+    k = int(lab[tuple(np.argwhere(cn)[0])])
+    return dict(inside=int(bool(gt[tuple(p)])), cn_k=k, cn_dist_mm=dist, **stats[k])
 
 
 def category(d):
@@ -123,24 +137,34 @@ def step_clicks(a, out):
     cases = dict(require_cases(pd.read_csv(a.splits), root, "train"))
     cdir = Path(a.train_cases).expanduser()
     cdir = cdir if any(cdir.glob("*.npz")) else next(cdir.rglob("*.npz")).parent
-    rows, t0 = [], time.time()
-    for i, cid in enumerate(sorted(need)):
+    part = out / "clicks.partial.csv"
+    rows = pd.read_csv(part).to_dict("records") if part.exists() else []
+    done = {r["cache_id"] for r in rows}
+    todo = [c for c in sorted(need) if c not in done]
+    print(f"S11H clicks | {len(need)} queue patients ({len(done)} already done)", flush=True)
+    t0 = time.time()
+    for i, cid in enumerate(todo):
         _, gt = load_case(cases[cid])
         gt = gt > 0
         lab = np.load(cdir / f"{cid}.npz")["lab"]
         big = largest(gt)
+        stats = candidate_stats(lab, gt)
         p0 = json.loads(str(oc.loc[cid, "click_xyz"]))
         for v in VARIANTS:
             for rep in range(1 if v == "deep" else REPEATS):
                 rng = np.random.default_rng(zlib.crc32(f"{cid}|{v}|{rep}".encode()))
                 p = make_click(v, big, p0, rng)
-                r = click_row(lab, gt, p)
+                r = click_row(lab, gt, p, stats)
                 if v == "deep" and abs(r["cn_dice"] - float(oc.loc[cid, "Cn_dice"])) > 1e-6:
                     raise SystemExit(f"PARITY FAILED {cid}: Cn Dice {r['cn_dice']} vs S3v {oc.loc[cid, 'Cn_dice']}")
                 rows.append(dict(cache_id=cid, variant=v, rep=rep, click_xyz=json.dumps(list(p)), **r))
-        if (i + 1) % 25 == 0 or i + 1 == len(need):
-            print(f"  {i + 1}/{len(need)} patients | {(time.time() - t0) / 60:.1f} min", flush=True)
+        if (i + 1) % 5 == 0 or i + 1 == len(todo):
+            pd.DataFrame(rows).to_csv(part, index=False)
+        if (i + 1) % 25 == 0 or i + 1 == len(todo):
+            print(f"  {i + 1}/{len(todo)} patients | {(time.time() - t0) / 60:.1f} min", flush=True)
     pd.DataFrame(rows).to_csv(out / "clicks.csv", index=False)
+    if part.exists():
+        part.unlink()
     print(f"PARITY OK (deep click reproduces S3v) -> {out / 'clicks.csv'}")
 
 
@@ -242,8 +266,8 @@ def main(argv=None):
         (out / "decision_rule.json").write_text(json.dumps(RULE, indent=1))
         step_clicks(a, out)
     else:
-        if not (out / "decision_rule.json").exists():
-            raise SystemExit("decision_rule.json missing: run --step clicks first")
+        if not (out / "decision_rule.json").exists() or not (out / "clicks.csv").exists():
+            raise SystemExit("clicks.csv missing: run (or resume) --step clicks first")
         step_analyse(a, out)
 
 
