@@ -41,6 +41,8 @@ def test_end_to_end(tmp_path):
         pp.append(dict(split="train_oof", cache_id=cid, B0_rad_dice=0.0 if problem else 0.8))
         if problem:
             fa.append(dict(cache_id=cid, cause="dropped_by_jury", state="harmed"))
+    rows.append(dict(cache_id="empty", k=-1, on_tumour=0, inter_vox=0, rank=np.nan, **{c: np.nan for c in D.CLUES if c != "rank"}))
+    pp.append(dict(split="train_oof", cache_id="empty", B0_rad_dice=0.0))
     k3 = tmp_path / "s3k"; k3.mkdir(); n3 = tmp_path / "s3n"; n3.mkdir(); a11 = tmp_path / "s11a"; a11.mkdir()
     pd.DataFrame(rows).to_csv(k3 / "train_oof_table.csv", index=False)
     pd.DataFrame(pp).to_csv(k3 / "per_patient.csv", index=False)

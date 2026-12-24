@@ -79,6 +79,7 @@ def main(argv=None):
     out = Path(a.out).expanduser(); out.mkdir(parents=True, exist_ok=True)
 
     tab = pd.read_csv(Path(a.s3k) / "train_oof_table.csv")
+    tab = tab[tab.k >= 0]                     # k = -1: placeholder row of a patient with no candidate at all
     miss = [c for c in CLUES if c not in tab.columns]
     if miss:
         raise SystemExit(f"clues missing from the candidate table: {miss}")
