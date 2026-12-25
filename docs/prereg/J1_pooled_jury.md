@@ -1,6 +1,6 @@
 # J1 pre-registration: one radiomics jury trained on candidates from several segmenter families
 
-Written 26 Dec 2026, before any SwinUNETR (B3) or Mamba out-of-fold candidate has been scored by any jury, and
+Written 26 Dec 2026, before any SwinUNETR (B3) out-of-fold candidate has been scored by any jury, and
 before any pooled jury has been fitted. Committed to the repository so the date is fixed. Nothing below may change
 after the first J1 metric is computed; any later change is reported as a deviation with its reason.
 
@@ -23,9 +23,9 @@ Train out-of-fold, 1,080 patients, mean Dice.
 
 - Patients: the 1,080 training patients only, out-of-fold for every segmenter. Validation (120) is reported
   descriptively. The 306 test patients are not used. External sets (Yunnan, AMBL) follow the separate external plan.
-- Segmenters (family): SegResNet (CNN), nnU-Net 3d_fullres (CNN), ResEnc-M (residual CNN), SwinUNETR (transformer),
-  U-Mamba (state space) **only if** its out-of-fold candidates are complete before J1 is run. The set is fixed when J1
-  starts; it is never chosen after seeing a jury result. Minimum: the first four.
+- Segmenters (family), fixed: SegResNet (CNN), nnU-Net 3d_fullres (CNN), ResEnc-M (residual CNN), SwinUNETR
+  (transformer). A state-space model (U-Mamba) was planned and dropped on 26 Dec 2026 02:16, before any J1 result
+  (vbk's decision; time). No family is added or removed after this.
 - Candidates for every segmenter: the same extraction (probability > 0.5, 26-connected, >= 0.1 ml, top 5 by size)
   and the same 24 clues (7 finder, 15 radiomics, 2 relative), computed by the same code (s6k candidate step).
 - Parity checks before any J1 number: SegResNet-only arm reproduces S3k (SegResNet) and B1/E3b transfer Dice;
