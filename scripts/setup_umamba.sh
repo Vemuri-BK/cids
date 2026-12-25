@@ -24,6 +24,8 @@ pip install "$CC1D" || { echo "STEP FAILED: causal-conv1d"; exit 1; }
 pip install "$MSSM" || { echo "STEP FAILED: mamba-ssm"; exit 1; }
 [ -d ~/U-Mamba ] || git clone https://github.com/bowang-lab/U-Mamba ~/U-Mamba || { echo "STEP FAILED: git clone"; exit 1; }
 pip install -e ~/U-Mamba/umamba || { echo "STEP FAILED: umamba package"; exit 1; }
+# newest transformers needs torch >= 2.6 and drops names mamba-ssm 2.2.2 imports
+pip install "transformers==4.43.4" || { echo "STEP FAILED: transformers pin"; exit 1; }
 
 echo "--- import + GPU check (GPU 0) ---"
 CUDA_VISIBLE_DEVICES=0 python - <<'PY'
