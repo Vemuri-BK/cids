@@ -14,10 +14,11 @@ echo "python: $($PY --version)  | nvcc: $(nvcc --version 2>/dev/null | tail -1 |
 if [ ! -d ~/venvs/umamba ]; then $PY -m venv ~/venvs/umamba; fi
 source ~/venvs/umamba/bin/activate
 pip install -U pip wheel setuptools packaging ninja
-# versions as in the U-Mamba README (torch 2.0.1 + CUDA 11.8)
-pip install torch==2.0.1 torchvision==0.15.2 --index-url https://download.pytorch.org/whl/cu118 || { echo "STEP FAILED: torch"; exit 1; }
-pip install "causal-conv1d>=1.2.0" --no-build-isolation || { echo "STEP FAILED: causal-conv1d"; exit 1; }
-pip install mamba-ssm --no-cache-dir --no-build-isolation || { echo "STEP FAILED: mamba-ssm"; exit 1; }
+# torch 2.0.1 (U-Mamba README) has no wheel for this Python; torch 2.4.1 + CUDA 11.8 has prebuilt
+# causal-conv1d 1.4.0 / mamba-ssm 2.2.2 wheels (downloaded, not compiled)
+pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu118 || { echo "STEP FAILED: torch"; exit 1; }
+pip install causal-conv1d==1.4.0 --no-build-isolation || { echo "STEP FAILED: causal-conv1d"; exit 1; }
+pip install mamba-ssm==2.2.2 --no-cache-dir --no-build-isolation || { echo "STEP FAILED: mamba-ssm"; exit 1; }
 [ -d ~/U-Mamba ] || git clone https://github.com/bowang-lab/U-Mamba ~/U-Mamba || { echo "STEP FAILED: git clone"; exit 1; }
 pip install -e ~/U-Mamba/umamba || { echo "STEP FAILED: umamba package"; exit 1; }
 
