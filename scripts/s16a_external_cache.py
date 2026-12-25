@@ -22,6 +22,11 @@ Usage (server, cids env; CPU only)
     python scripts/s16a_external_cache.py unzip   --raw ~/data/external/yunnan_dce/raw
     python scripts/s16a_external_cache.py convert --raw ~/data/external/yunnan_dce/raw --out ~/data/external/yunnan_dce/cache --workers 4
     python scripts/s16a_external_cache.py qc      --out ~/data/external/yunnan_dce/cache
+AMBL (after s16b recovered the true geometry; images + masks rewritten with that affine first):
+    python scripts/s16a_external_cache.py convert_ambl --raw ~/data/external/ambl/raw --out ~/data/external/ambl/cache --workers 4
+    python scripts/s16a_external_cache.py qc --out ~/data/external/ambl/cache
+    label = malignant mask (_tum); extra key 'sus' = all lesions with their own numbers (benign = sus components
+    not overlapping the label); benign-only patients get an empty label (flagged in the manifest by n_tum = 0)
 """
 from __future__ import annotations
 
@@ -37,8 +42,9 @@ PATCH_SIZE = (128, 128, 64)
 ZENODO_YUNNAN = "8068383"
 
 
-def transform(pre, post, label, extra=None):
-    """Exact MAMA-MIA cache transform. pre/post/label/extra: file paths (extra: dict name -> path)."""
+def transform(pre, post, label, extra=None, keep_labels=()):
+    """Exact MAMA-MIA cache transform. pre/post/label/extra: file paths (extra: dict name -> path).
+    Extras named in keep_labels keep their integer values (e.g. one number per lesion); others become 0/1."""
     from monai.transforms import (Compose, ConcatItemsd, CropForegroundd, DeleteItemsd, EnsureChannelFirstd,
                                   EnsureTyped, LoadImaged, Orientationd, ScaleIntensityRangePercentilesd,
                                   Spacingd, SpatialPadd)
@@ -62,7 +68,8 @@ def transform(pre, post, label, extra=None):
     d = t(dict(image_pre=str(pre), image_post=str(post), label=str(label), **{k: str(v) for k, v in extra.items()}))
     out = dict(image=d["image"].numpy().astype(np.float16), label=(d["label"].numpy() > 0).astype(np.uint8))
     for k in extra:
-        out[k] = (d[k].numpy() > 0).astype(np.uint8)
+        v = d[k].numpy()
+        out[k] = np.rint(v).astype(np.uint8) if k in keep_labels else (v > 0).astype(np.uint8)
     return out
 
 
@@ -199,6 +206,97 @@ def step_convert(a):
     print(f"-> {out}  (manifest {mf})")
 
 
+def _ambl_one(job):
+    """AMBL: rewrite the four volumes with the recovered affine (S16b), then the exact cache transform."""
+    import tempfile
+    import nibabel as nib
+    cid, files, affine, out_path = job
+    A = np.array(json.loads(affine), float)
+    zooms = np.linalg.norm(A[:3, :3], axis=0)
+    with tempfile.TemporaryDirectory() as td:
+        paths = {}
+        for k, f in files.items():
+            arr = np.asanyarray(nib.load(f).dataobj)
+            arr = arr.astype(np.float32) if k in ("pre", "post") else np.rint(arr).astype(np.uint8)
+            paths[k] = Path(td) / f"{k}.nii.gz"
+            nib.save(nib.Nifti1Image(arr, A), str(paths[k]))
+            if k == "tum":
+                gt_ml = float((arr > 0).sum() * np.prod(zooms) / 1000)
+            if k == "sus":
+                n_lab = int(len(np.unique(arr)) - 1)
+        d = transform(paths["pre"], paths["post"], paths["tum"], {"sus": paths["sus"]}, keep_labels=("sus",))
+    np.savez_compressed(out_path, **d)
+    lab = d["label"][0]
+    return dict(cache_id=cid, status="ok", spacing="x".join(f"{z:.3f}" for z in zooms), axcodes="".join(nib.aff2axcodes(A)),
+                cache_shape="x".join(map(str, lab.shape)), gt_ml_src=gt_ml, gt_ml_cache=float(lab.sum()) / 1000,
+                vol_ratio=float(lab.sum()) / 1000 / gt_ml if gt_ml > 0 else np.nan, sus_labels_src=n_lab,
+                sus_labels_cache=int(len(np.unique(d["sus"])) - 1))
+
+
+def step_convert_ambl(a):
+    import pandas as pd
+    raw = Path(a.raw).expanduser()
+    geo = pd.read_csv(Path(a.geometry).expanduser() if a.geometry else raw / "geometry" / "geometry.csv")
+    pts = pd.read_csv(raw / "BreastDCEDL_AMBL_paitents.csv")
+    geo = geo.merge(pts[["pid", "n_tum", "n_sus", "n_bng"]], on="pid", how="left")
+    out = Path(a.out).expanduser() / "test"
+    out.mkdir(parents=True, exist_ok=True)
+    dce, st = raw / "unpacked" / "dce", raw / "unpacked" / "sus_tum"
+    jobs, rows = [], []
+    for r in geo.itertuples():
+        num = r.pid.split("_")[1]
+        cid = f"ambl_{num}"
+        files = dict(pre=dce / f"{num}sh_dce_acq0.nii.gz", post=dce / f"{num}sh_dce_acq1.nii.gz",
+                     tum=st / f"{r.pid}_tum.nii.gz", sus=st / f"{r.pid}_sus.nii.gz")
+        if r.status != "ok":
+            rows.append(dict(cache_id=cid, status=f"skipped: geometry {r.status}"))
+            continue
+        if not all(f.exists() for f in files.values()):
+            rows.append(dict(cache_id=cid, status="missing files"))
+            continue
+        if (out / f"{cid}.npz").exists() and not a.redo:
+            continue
+        jobs.append((cid, {k: str(v) for k, v in files.items()}, r.affine_ras, str(out / f"{cid}.npz")))
+    print(f"converting {len(jobs)} AMBL cases -> {out}", flush=True)
+    if a.workers > 1:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        with ProcessPoolExecutor(a.workers) as pool:
+            futs = {pool.submit(_ambl_one, j): j[0] for j in jobs}
+            for i, fu in enumerate(as_completed(futs)):
+                try:
+                    rows.append(fu.result())
+                except Exception as e:
+                    rows.append(dict(cache_id=futs[fu], status=f"ERROR {e}"))
+                if (i + 1) % 10 == 0:
+                    print(f"  {i + 1}/{len(jobs)}", flush=True)
+    else:
+        for j in jobs:
+            try:
+                rows.append(_ambl_one(j))
+            except Exception as e:
+                rows.append(dict(cache_id=j[0], status=f"ERROR {e}"))
+    mf = Path(a.out).expanduser() / "manifest.csv"
+    df = pd.DataFrame(rows)
+    if mf.exists() and not a.redo:
+        old = pd.read_csv(mf)
+        df = pd.concat([old[~old.cache_id.isin(df.cache_id)], df]) if len(df) else old
+    meta = geo.assign(cache_id="ambl_" + geo.pid.str.split("_").str[1])[["cache_id", "pid", "tcpid", "n_tum", "n_sus", "n_bng"]]
+    df = df.drop(columns=[c for c in ("pid", "tcpid", "n_tum", "n_sus", "n_bng") if c in df], errors="ignore").merge(meta, on="cache_id", how="left")
+    df = df.sort_values("cache_id")
+    df.to_csv(mf, index=False)
+    ok = df[df.status == "ok"]
+    print(f"\nok {len(ok)} / {len(df)}; problems: {df[df.status != 'ok'][['cache_id', 'status']].to_dict('records')}")
+    if len(ok):
+        can = ok[ok.n_tum > 0]
+        print(f"with cancer {len(can)}, benign only {int((ok.n_tum == 0).sum())}, cancer + benign {int(((ok.n_tum > 0) & (ok.n_bng > 0)).sum())}")
+        print(f"spacing (most common): {ok.spacing.mode().iloc[0]} | axcodes: {ok.axcodes.value_counts().to_dict()}")
+        print(f"tumour ml (source, true mm) median {can.gt_ml_src.median():.2f}, range {can.gt_ml_src.min():.2f}-{can.gt_ml_src.max():.2f}")
+        print(f"volume ratio cache/source median {can.vol_ratio.median():.3f}, min {can.vol_ratio.min():.3f}, max {can.vol_ratio.max():.3f}")
+        lost = ok[ok.sus_labels_cache < ok.sus_labels_src]
+        print(f"lesion labels lost by resampling (tiny lesions): {len(lost)} {lost.cache_id.tolist()[:10]}")
+    print(f"-> {out}  (manifest {mf})")
+
+
 def step_qc(a):
     import matplotlib
     matplotlib.use("Agg")
@@ -250,10 +348,16 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     c.add_argument("--workers", type=int, default=1)
     c.add_argument("--redo", action="store_true")
+    b = sub.add_parser("convert_ambl")
+    b.add_argument("--raw", required=True)
+    b.add_argument("--geometry", default="", help="geometry.csv from s16b (default <raw>/geometry/geometry.csv)")
+    b.add_argument("--out", required=True)
+    b.add_argument("--workers", type=int, default=1)
+    b.add_argument("--redo", action="store_true")
     q = sub.add_parser("qc")
     q.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    dict(parity=step_parity, verify=step_verify, unzip=step_unzip, convert=step_convert, qc=step_qc)[a.step](a)
+    dict(parity=step_parity, verify=step_verify, unzip=step_unzip, convert=step_convert, convert_ambl=step_convert_ambl, qc=step_qc)[a.step](a)
 
 
 if __name__ == "__main__":
