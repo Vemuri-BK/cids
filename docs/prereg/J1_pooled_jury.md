@@ -39,6 +39,14 @@ Train out-of-fold, 1,080 patients, mean Dice.
 - Pool: candidates from every included segmenter stacked, no weighting (each segmenter contributes the same 1,080
   patients and at most 5 candidates per patient).
 
+## Jury recipes (revision 26 Dec 2026 22:55, before any J1 number)
+
+Both recipes are run with the same pools, folds and arms:
+- **ST (primary):** the S19A set transformer recipe (fixed hyper-parameters, 3-seed ensemble, inner-CV threshold).
+- **HGB (secondary):** the S3k B0_rad boosted-tree recipe (as originally written).
+Rule P1 is tested for each recipe separately (Holm across target segmenters within a recipe). The paper's main
+claim uses ST; HGB is reported next to it. Reference arms for ST: J_seg = S19B / B3 'ST' (SegResNet-trained ST).
+
 ## Arms (for each target segmenter s)
 
 | Arm | Trained on | Role |
