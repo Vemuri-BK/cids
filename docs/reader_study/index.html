@@ -151,11 +151,12 @@
     <h2 style="font-family:Cambria,Georgia,serif;color:var(--wine);margin-top:0">All cases done. Thank you!</h2>
     <p>Please press the button below. It saves one small file (<b id="fname"></b>) in your Downloads folder.
        Please send that file back by email. It holds only your answers, clicks and times.</p>
+    <p>Want to check an answer? Open any case below and change it. Your first and final answers are both kept.</p>
+    <div id="reviewlist" style="max-height:260px;overflow:auto;background:#fff;border-radius:8px;padding:6px 10px;margin-bottom:12px"></div>
     <p>Any overall comment on the tool or the outlines (optional):</p>
     <textarea id="overall" style="height:80px"></textarea>
     <div class="row" style="margin-top:10px">
       <button class="btn" id="download">Save my answers file</button>
-      <button class="btn light" id="review">Go back to the cases</button>
     </div>
     <p class="hint" id="saved"></p>
   </div>
@@ -202,6 +203,8 @@
     if (cur < 0) return;
     act();
     const r = st.rec[order[cur]];
+    if (!r.first_pass && complete(r)) r.first_pass = { answer: r.answer, confidence: r.confidence, no_tumour: r.no_tumour,
+      click: r.click ? { x: r.click.x, y: r.click.y, z: r.click.z } : null };
     if (wallStart !== null) r.wall_ms += Date.now() - wallStart;
     wallStart = null; lastAct = null;
     r.finished = new Date().toISOString();
@@ -396,6 +399,7 @@
   // ---------------------------------------------------------------- answers
   function answer(k) {
     const r = st.rec[order[cur]];
+    if (r.answer && r.answer !== k) r.n_changes = (r.n_changes || 0) + 1;
     r.answer = k;
     if (r.first_answer_ms === null) { act(); r.first_answer_ms = r.active_ms; }
     if (k !== "none") { r.click = null; r.no_tumour = false; $("notumour").checked = false; }
@@ -424,7 +428,7 @@
     $("viewer").style.cursor = r.answer === "none" ? "crosshair" : "default";
     $("clickinfo").textContent = r.click ? "Click saved on slice " + (r.click.slice + 1) + "." : (r.no_tumour ? "" : "No click yet.");
     $("next").disabled = !complete(r);
-    $("next").textContent = cur === order.length - 1 ? "Finish" : "Next case";
+    $("next").textContent = reviewing ? "Back to the list" : (cur === order.length - 1 ? "Finish" : "Next case");
     const miss = [];
     if (!r.answer) miss.push("choose an answer"); if (!r.confidence) miss.push("sure / unsure");
     if (r.answer === "none" && !r.click && !r.no_tumour) miss.push("one click on the tumour");
@@ -432,6 +436,7 @@
     $("back").disabled = cur <= 1;
   }
   $("next").onclick = () => {
+    if (reviewing) { leaveCase(); cur = -1; reviewing = false; show("done"); return; }
     if (cur === 0) { leaveCase(); cur = -1; show("afterpractice"); return; }
     if (cur === order.length - 1) { leaveCase(); cur = -1; st.pos = order.length; save(); show("done"); return; }
     showCase(cur + 1);
@@ -456,14 +461,25 @@
   // ---------------------------------------------------------------- screens and saving
   function show(id) {
     st.screen = id; save();
+    if (id === "done") buildReview();
     ["welcome", "afterpractice", "done"].forEach((s) => $(s).classList.toggle("on", s === id));
     $("reading").classList.toggle("on", id === "reading");
     if (id !== "reading") $("prog").textContent = "";
   }
+  function firstCols(r) {
+    const f = r.first_pass;
+    if (!f) return ["", "", "", "", "", "", r.n_changes || 0, ""];
+    const c = f.click || {}, now = r.click || {};
+    const changed = f.answer !== r.answer || f.confidence !== r.confidence || f.no_tumour !== r.no_tumour ||
+      c.x !== now.x || c.y !== now.y || c.z !== now.z;
+    return [f.answer, f.confidence, f.no_tumour ? 1 : 0, c.x, c.y, c.z, r.n_changes || 0, changed ? 1 : 0];
+  }
   function csv() {
     const cols = ["reader", "case", "practice", "answer", "confidence", "no_tumour", "click_slice", "click_col", "click_row",
       "click_x", "click_y", "click_z", "n_clicks", "active_s", "wall_s", "first_answer_s", "idle_gaps_over_30s", "n_pauses",
-      "n_visits", "n_slices_seen", "started", "finished", "comment"];
+      "n_visits", "n_slices_seen", "started", "finished", "comment",
+      "first_pass_answer", "first_pass_confidence", "first_pass_no_tumour", "first_pass_click_x", "first_pass_click_y",
+      "first_pass_click_z", "n_answer_changes", "changed_after_first_pass"];
     const q = (v) => { v = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
     const lines = [cols.join(",")];
     order.forEach((l) => {
@@ -471,7 +487,7 @@
       lines.push([st.reader, l, l === S.practice ? 1 : 0, r.answer, r.confidence, r.no_tumour ? 1 : 0, c.slice !== undefined ? c.slice + 1 : "",
         c.col, c.row, c.x, c.y, c.z, r.n_clicks, (r.active_ms / 1000).toFixed(1), (r.wall_ms / 1000).toFixed(1),
         r.first_answer_ms === null ? "" : (r.first_answer_ms / 1000).toFixed(1), r.idle_gaps, r.n_pauses, r.n_visits,
-        r.slices_seen.length, r.started, r.finished, r.comment].map(q).join(","));
+        r.slices_seen.length, r.started, r.finished, r.comment].concat(firstCols(r)).map(q).join(","));
     });
     lines.push(["#overall_comment", q(st.overall)].join(","));
     lines.push(["#study", q(S.study), "created", st.created, "saved", new Date().toISOString()].join(","));
@@ -485,10 +501,25 @@
     a.download = fname(); document.body.appendChild(a); a.click(); a.remove();
     $("saved").textContent = "Saved as " + fname() + " in your Downloads folder. Please email it back. You may now close this page.";
   };
-  $("review").onclick = () => showCase(order.length - 1);
+  let reviewing = false;
+  function buildReview() {
+    const box = $("reviewlist"); box.innerHTML = "";
+    const tb = document.createElement("table"); tb.className = "sum"; tb.style.width = "100%";
+    S.cases.forEach((l, i) => {
+      const r = st.rec[l], tr = document.createElement("tr");
+      const ans = r.answer === "none" ? (r.no_tumour ? "None (no tumour seen)" : "None + click") : (r.answer ? "Outline " + r.answer : "-");
+      tr.innerHTML = "<td>Case " + (i + 1) + "</td><td>" + ans + "</td><td>" + (r.confidence || "") + "</td>";
+      const td = document.createElement("td"), b = document.createElement("button");
+      b.className = "btn light sm"; b.textContent = "Open"; b.onclick = () => { reviewing = true; showCase(i + 1); };
+      td.appendChild(b); tr.appendChild(td); tb.appendChild(tr);
+    });
+    box.appendChild(tb);
+  }
   $("gostudy").onclick = () => showCase(1);
   $("startbtn").onclick = () => {
-    if (load() && !confirm("Start again from the beginning? Earlier answers in this browser will be cleared.")) return;
+    const old = load();
+    if (old && !confirm("Start again from the beginning? Your earlier answers will be kept as a backup in this browser, but the study restarts at the practice case.")) return;
+    if (old) { try { localStorage.setItem(KEY + "|backup|" + new Date().toISOString(), JSON.stringify(old)); } catch (e) {} }
     st = fresh(); st.reader = $("reader").value.trim(); save(); showCase(0);
   };
   $("resumebtn").onclick = () => {

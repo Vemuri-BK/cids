@@ -10,7 +10,7 @@ Per case (study cases only; the practice case is skipped):
                                      the Click tool (nnInteractive, GPU; final_dice left empty, needs_click_tool = 1)
                      none + 'cannot see a tumour' -> no mask (Dice 0)
     click_in_tumour, click_dist_mm   click against the expert tumour mask (mm, 1 mm cache voxels)
-Summary: choice accuracy (all, per group, sure / unsure), complete failures (Dice < 0.1) automatic vs after the reader,
+Summary: choice accuracy at the first pass (primary: the answer given before any review) and final, per group, sure / unsure, complete failures (Dice < 0.1) automatic vs after the reader,
 time (median active seconds) for choice-only vs click cases; the two no-outline cases are reported apart.
 Development data only (training out-of-fold); a dry run by the student is a test of the pipeline, not reader data.
 Outputs (<out>/<answers stem>/): per_case.csv, summary.json
@@ -73,7 +73,9 @@ def dist_to_mask(m, p):
 def summarise(pc):
     s = pc[pc.answered]
     out = dict(n_cases=int(len(pc)), n_answered=int(len(s)),
+               choice_accuracy_first_pass=float(s.first_pass_ok.dropna().astype(float).mean()) if s.first_pass_ok.notna().any() else np.nan,
                choice_accuracy=float(s.choice_ok.mean()) if len(s) else np.nan,
+               n_changed_after_first_pass=int(s.changed_after_first_pass.sum()),
                accuracy_by_group={g: float(v.choice_ok.mean()) for g, v in s.groupby("group")},
                n_by_group={g: int(len(v)) for g, v in s.groupby("group")},
                accuracy_sure=float(s[s.confidence == "sure"].choice_ok.mean()) if (s.confidence == "sure").any() else np.nan,
@@ -121,11 +123,15 @@ def main(argv=None):
     for lab_, k in key.iterrows():
         r = ans.loc[lab_]
         answer = str(r.answer) if isinstance(r.answer, str) else ""
+        fp = r.get("first_pass_answer", "")
+        fp = fp if isinstance(fp, str) else ""
         rc = right_choice(k)
         row = dict(case=lab_, group=k.group, options_shown=k.options_shown if isinstance(k.options_shown, str) else "",
                    has_options=isinstance(k.options_shown, str) and len(k.options_shown) > 0,
                    answer=answer, confidence=r.confidence if isinstance(r.confidence, str) else "",
                    answered=bool(answer), right_choice=rc, choice_ok=answer == rc, jury_dice=float(k.jury_dice),
+                   first_pass_answer=fp, first_pass_ok=(fp == rc) if fp else np.nan,
+                   changed_after_first_pass=int(r.get("changed_after_first_pass", 0) or 0) if fp else 0,
                    final_dice=np.nan, needs_click_tool=False, click_in_tumour=np.nan, click_dist_mm=np.nan,
                    near_blob=np.nan, near_blob_mm=np.nan, active_s=float(r.active_s), wall_s=float(r.wall_s),
                    n_slices_seen=int(r.n_slices_seen), comment=r.comment if isinstance(r.comment, str) else "")
