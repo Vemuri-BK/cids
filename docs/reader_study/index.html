@@ -114,6 +114,7 @@
     <div id="casetitle" style="font-size:15px;color:var(--mute)"></div>
     <h3>1. Which outline shows the tumour?</h3>
     <div class="opts" id="opts"></div>
+    <div class="hint" id="nooptions" style="display:none;margin-top:6px;font-size:14px;color:var(--ink)">The computer found <b>no possible tumour</b> on this scan, so there are no outlines. Please choose <b>None of these</b>, then look through the slices and click on the tumour, or tick "I cannot see a tumour".</div>
     <h3 style="margin-top:14px">How sure are you?</h3>
     <div class="row">
       <button class="btn light" id="sure">Sure</button>
@@ -254,6 +255,7 @@
   }
   function buildOptions() {
     const box = $("opts"); box.innerHTML = "";
+    $("nooptions").style.display = curCase.options.length ? "none" : "";
     curCase.options.concat(["none"]).forEach((k) => {
       const b = document.createElement("button");
       b.className = "opt " + k; b.id = "opt_" + k;
