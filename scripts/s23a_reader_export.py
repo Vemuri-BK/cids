@@ -139,8 +139,13 @@ def unrle(runs, shape):
     return f.reshape(shape)
 
 
-def window_u8(vol, body):
+def window_u8(vol, body, floor0=False):
+    """Body percentiles 1 - 99.5 -> 0-255. floor0 (subtraction): values below 0 (washout / no enhancement) are black."""
     v = vol[body] if body.any() else vol.ravel()
+    if floor0:
+        v = v[v > 0] if (v > 0).any() else v
+        lo, hi = 0.0, float(np.percentile(v, 99.5))
+        return (np.clip(vol / max(hi, 1e-6), 0, 1) * 255).astype(np.uint8)
     lo, hi = np.percentile(v, [1, 99.5])
     return (np.clip((vol - lo) / max(hi - lo, 1e-6), 0, 1) * 255).astype(np.uint8)
 
@@ -158,7 +163,7 @@ def export_case(label, img, lab, kept, rejected, out_pkg, step=2, quality=85):
         if len(zz) and not any(z in zs for z in zz):
             zs.append(int(zz[len(zz) // 2]))
     zs = sorted(set(zs))
-    series = {"sub": window_u8(img[1] - img[0], body), "post": window_u8(img[1], body)}
+    series = {"sub": window_u8(img[1] - img[0], body, floor0=True), "post": window_u8(img[1], body)}
     d = out_pkg / "img" / label
     d.mkdir(parents=True, exist_ok=True)
     for i, z in enumerate(zs):

@@ -149,3 +149,10 @@ def test_end_to_end_package_has_no_ids_or_expert(tmp_path, monkeypatch):
     pkg = out / R.PKG
     case = (pkg / "data" / "case01.js").read_text()
     assert '"outlines"' in case and '"x0"' in case
+
+
+def test_subtraction_window_negatives_black():
+    body = np.ones((4, 4, 2), bool)
+    v = np.linspace(-50, 100, 32).reshape(4, 4, 2)
+    u = R.window_u8(v, body, floor0=True)
+    assert u[v <= 0].max() == 0 and u.max() >= 250

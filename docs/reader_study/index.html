@@ -25,7 +25,6 @@
             height: calc(100vh - 175px); min-height:420px; overflow:hidden; }
   #stack { position:relative; }
   #stack img, #stack canvas { position:absolute; left:0; top:0; width:100%; height:100%; image-rendering:auto; }
-  #stack canvas { image-rendering: pixelated; }
   #pauseveil { position:absolute; inset:0; background:var(--wine); color:#fff; display:none; align-items:center;
                justify-content:center; flex-direction:column; font-size:22px; z-index:5; gap:14px; }
   #pauseveil.on { display:flex; }
@@ -258,7 +257,8 @@
       lab.innerHTML = ' <input type="checkbox" checked data-k="' + k + '"> <span class="swatch" style="background:rgb(' + COLORS[k] + ')"></span>' + k;
       lab.querySelector("input").onchange = (e) => { hidden[k] = !e.target.checked; draw(); };
       const go = document.createElement("button"); go.className = "btn light"; go.style.padding = "3px 8px"; go.style.fontSize = "13px";
-      go.textContent = "go to " + k; go.onclick = () => { const zs = Object.keys(curCase.outlines[k]).map(Number);
+      const zk = Object.keys(curCase.outlines[k]).map(Number);
+      go.textContent = "go to " + k + (zk.length ? " (slices " + (Math.min.apply(null, zk) + 1) + "\u2013" + (Math.max.apply(null, zk) + 1) + ")" : ""); go.onclick = () => { const zs = Object.keys(curCase.outlines[k]).map(Number);
         if (zs.length) { let best = zs[0], ba = -1; zs.forEach((z) => { const a = area(curCase.outlines[k][z]); if (a > ba) { ba = a; best = z; } }); setSlice(best); } };
       j.appendChild(lab); j.appendChild(go);
     });
@@ -271,7 +271,6 @@
     const s = Math.min(W / curCase.w, H / curCase.h);
     $("stack").style.width = Math.floor(curCase.w * s) + "px";
     $("stack").style.height = Math.floor(curCase.h * s) + "px";
-    const c = $("ov"); c.width = curCase.w; c.height = curCase.h;
   }
   window.addEventListener("resize", () => { if (curCase && cur >= 0) { layout(); draw(); } });
   function pad3(n) { return ("00" + n).slice(-3); }
@@ -280,32 +279,43 @@
     $("im").src = "img/" + label + "/" + series + "_" + pad3(sl) + ".jpg";
     $("im").style.filter = "brightness(" + $("bri").value / 100 + ") contrast(" + $("con").value / 100 + ")";
     $("slabel").textContent = (sl + 1) + " / " + curCase.n;
-    const c = $("ov"), g = c.getContext("2d"), w = curCase.w, h = curCase.h;
-    const img = g.createImageData(w, h), d = img.data;
+    const c = $("ov"), w = curCase.w, h = curCase.h;
+    const dpr = window.devicePixelRatio || 1, cw = c.clientWidth || w, ch = c.clientHeight || h;
+    c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr);
+    const g = c.getContext("2d"), sx = c.width / w, sy = c.height / h;
+    g.clearRect(0, 0, c.width, c.height);
     if (showAll) {
       curCase.options.forEach((k) => {
         if (hidden[k]) return;
         const runs = curCase.outlines[k][String(sl)];
         if (!runs) return;
-        const m = unrle(runs, w * h), col = COLORS[k];
+        const m = unrle(runs, w * h), col = "rgb(" + COLORS[k].join(",") + ")";
+        const path = new Path2D(); let tx = -1, ty = 1e9;
         for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
           const p = y * w + x;
           if (!m[p]) continue;
-          if (x === 0 || y === 0 || x === w - 1 || y === h - 1 || !m[p - 1] || !m[p + 1] || !m[p - w] || !m[p + w]) {
-            d[4 * p] = col[0]; d[4 * p + 1] = col[1]; d[4 * p + 2] = col[2]; d[4 * p + 3] = 255;
-          }
+          if (y < ty || (y === ty && x > tx)) { ty = y; tx = x; }
+          const X = x * sx, Y = y * sy, X2 = (x + 1) * sx, Y2 = (y + 1) * sy;
+          if (y === 0 || !m[p - w]) { path.moveTo(X, Y); path.lineTo(X2, Y); }
+          if (y === h - 1 || !m[p + w]) { path.moveTo(X, Y2); path.lineTo(X2, Y2); }
+          if (x === 0 || !m[p - 1]) { path.moveTo(X, Y); path.lineTo(X, Y2); }
+          if (x === w - 1 || !m[p + 1]) { path.moveTo(X2, Y); path.lineTo(X2, Y2); }
         }
+        g.lineCap = "round"; g.lineJoin = "round";
+        g.strokeStyle = "rgba(0,0,0,0.85)"; g.lineWidth = 4.5 * dpr; g.stroke(path);
+        g.strokeStyle = col; g.lineWidth = 2.2 * dpr; g.stroke(path);
+        const fs = Math.round(15 * dpr), lx = (tx + 1) * sx + 4 * dpr, ly = ty * sy - 4 * dpr;
+        g.font = "bold " + fs + "px Calibri, Arial, sans-serif";
+        g.fillStyle = "rgba(0,0,0,0.7)"; g.fillRect(lx - 2 * dpr, ly - fs, fs * 0.9, fs * 1.15);
+        g.fillStyle = col; g.fillText(k, lx, ly);
       });
     }
     const r = st.rec[label];
     if (r.click && r.click.slice === sl) {
-      const cx = r.click.col, cy = r.click.row;
-      for (let t = -4; t <= 4; t++) {
-        [[cx + t, cy], [cx, cy + t]].forEach(([x, y]) => { if (x >= 0 && y >= 0 && x < w && y < h) {
-          const p = 4 * (y * w + x); d[p] = 255; d[p + 1] = 40; d[p + 2] = 40; d[p + 3] = 255; } });
-      }
+      const cx = (r.click.col + 0.5) * sx, cy = (r.click.row + 0.5) * sy, L = 9 * dpr;
+      g.strokeStyle = "rgb(255,40,40)"; g.lineWidth = 2.5 * dpr;
+      g.beginPath(); g.moveTo(cx - L, cy); g.lineTo(cx + L, cy); g.moveTo(cx, cy - L); g.lineTo(cx, cy + L); g.stroke();
     }
-    g.putImageData(img, 0, 0);
     if (r.slices_seen.indexOf(sl) < 0) r.slices_seen.push(sl);
   }
   function setSlice(v) { sl = Math.max(0, Math.min(curCase.n - 1, v)); $("slice").value = sl; draw(); }
