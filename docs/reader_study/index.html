@@ -25,7 +25,10 @@
             height: calc(100vh - 175px); min-height:420px; overflow:hidden; }
   #viewer { gap:10px; }
   .stk { position:relative; }
+  .stk .clip { position:absolute; inset:0; overflow:hidden; }
+  .stk .inner { position:absolute; left:0; top:0; width:100%; height:100%; transform-origin:0 0; }
   .stk img, .stk canvas { position:absolute; left:0; top:0; width:100%; height:100%; image-rendering:auto; }
+  .zb.sel { outline:3px solid var(--ink); outline-offset:1px; }
   .stk .cap { position:absolute; left:6px; top:-1px; transform:translateY(-100%); color:#ddd; font-size:13px; }
   #viewer { padding-top:22px; }
   #pauseveil { position:absolute; inset:0; background:var(--wine); color:#fff; display:none; align-items:center;
@@ -85,8 +88,8 @@
 <div id="reading">
   <div>
     <div id="viewer">
-      <div id="stack" class="stk"><span class="cap">Post-contrast (outlines, click here)</span><img id="im" alt="Post-contrast slice"><canvas id="ov"></canvas></div>
-      <div id="stack2" class="stk"><span class="cap">Pre-contrast (same slice)</span><img id="im2" alt="Pre-contrast slice"><canvas id="ov2"></canvas></div>
+      <div id="stack" class="stk"><span class="cap">Post-contrast (outlines, click here)</span><div class="clip"><div class="inner" id="in1"><img id="im" alt="Post-contrast slice"><canvas id="ov"></canvas></div></div></div>
+      <div id="stack2" class="stk"><span class="cap">Pre-contrast (same slice)</span><div class="clip"><div class="inner" id="in2"><img id="im2" alt="Pre-contrast slice"><canvas id="ov2"></canvas></div></div></div>
       <div id="pauseveil"><div>Paused</div><button class="btn light" id="resumepause">Continue</button></div>
     </div>
     <div class="ctrl">
@@ -97,6 +100,8 @@
       <span style="margin-left:12px">Brightness</span><input type="range" id="bri" min="40" max="160" value="100">
       <span>Contrast</span><input type="range" id="con" min="40" max="160" value="100">
       <button class="btn light" id="resetwin">Reset brightness</button>
+      <span style="margin-left:12px" title="When zoomed in, drag the image to move it">Zoom (drag to move)</span>
+      <button class="btn light zb" data-z="1">1&times;</button><button class="btn light zb" data-z="2">2&times;</button><button class="btn light zb" data-z="3">3&times;</button>
     </div>
     <div class="ctrl" id="showrow">
       <span>Show outlines:</span>
@@ -127,7 +132,7 @@
       <button class="btn teal" id="pause">Pause</button>
     </div>
     <div class="hint" id="needs"></div>
-    <div class="hint" style="margin-top:10px">Keys: <kbd>&uarr;</kbd><kbd>&darr;</kbd> slices, <kbd>A</kbd><kbd>B</kbd><kbd>C</kbd><kbd>N</kbd> answer, <kbd>H</kbd> hide outlines, <kbd>P</kbd> pause</div>
+    <div class="hint" style="margin-top:10px">Keys: <kbd>&uarr;</kbd><kbd>&darr;</kbd> slices, <kbd>A</kbd><kbd>B</kbd><kbd>C</kbd><kbd>N</kbd> answer, <kbd>H</kbd> hide outlines, <kbd>+</kbd><kbd>&minus;</kbd> zoom, <kbd>P</kbd> pause</div>
   </div>
 </div>
 
@@ -167,7 +172,7 @@
   let st = load() || fresh();
   const SERIES = S.series || ["post"];
   const HASPRE = SERIES.indexOf("pre") >= 0;
-  let cur = -1, curCase = null, series = "post", sl = 0, showPre = HASPRE, mouse = null, showAll = true, hidden = {};
+  let cur = -1, curCase = null, series = "post", sl = 0, showPre = HASPRE, mouse = null, Z = 1, zc = [0.5, 0.5], drag = null, dragged = false, showAll = true, hidden = {};
   let lastAct = null, paused = false;
 
   function fresh() {
@@ -234,7 +239,7 @@
       r.n_visits += 1; if (!r.started) r.started = new Date().toISOString();
       wallStart = Date.now(); lastAct = performance.now(); paused = false;
       $("pauseveil").classList.remove("on");
-      hidden = {}; showAll = true; $("showall").checked = true;
+      hidden = {}; showAll = true; $("showall").checked = true; Z = 1; zc = [0.5, 0.5];
       sl = curCase.start;
       $("slice").max = curCase.n - 1; $("slice").value = sl;
       $("casetitle").innerHTML = (label === S.practice ? '<span class="tag">Practice case</span>' :
@@ -265,7 +270,7 @@
       const go = document.createElement("button"); go.className = "btn light"; go.style.padding = "3px 8px"; go.style.fontSize = "13px";
       const zk = Object.keys(curCase.outlines[k]).map(Number);
       go.textContent = "go to " + k + (zk.length ? " (slices " + (Math.min.apply(null, zk) + 1) + "\u2013" + (Math.max.apply(null, zk) + 1) + ")" : ""); go.onclick = () => { const zs = Object.keys(curCase.outlines[k]).map(Number);
-        if (zs.length) { let best = zs[0], ba = -1; zs.forEach((z) => { const a = area(curCase.outlines[k][z]); if (a > ba) { ba = a; best = z; } }); setSlice(best); } };
+        if (zs.length) { let best = zs[0], ba = -1; zs.forEach((z) => { const a = area(curCase.outlines[k][z]); if (a > ba) { ba = a; best = z; } }); setSlice(best); centreOn(k); } };
       j.appendChild(lab); j.appendChild(go);
     });
   }
@@ -283,7 +288,7 @@
   function drawPre() {
     if (!(showPre && HASPRE) || !curCase) return;
     const c = $("ov2"), dpr = window.devicePixelRatio || 1;
-    c.width = Math.round((c.clientWidth || curCase.w) * dpr); c.height = Math.round((c.clientHeight || curCase.h) * dpr);
+    c.width = Math.round((c.clientWidth || curCase.w) * dpr * Z); c.height = Math.round((c.clientHeight || curCase.h) * dpr * Z);
     const g = c.getContext("2d"); g.clearRect(0, 0, c.width, c.height);
     const cross = (fx, fy, col, L) => { const x = fx * c.width, y = fy * c.height; g.strokeStyle = col; g.lineWidth = 2 * dpr;
       g.beginPath(); g.moveTo(x - L, y); g.lineTo(x + L, y); g.moveTo(x, y - L); g.lineTo(x, y + L); g.stroke(); };
@@ -302,7 +307,7 @@
     $("slabel").textContent = (sl + 1) + " / " + curCase.n;
     const c = $("ov"), w = curCase.w, h = curCase.h;
     const dpr = window.devicePixelRatio || 1, cw = c.clientWidth || w, ch = c.clientHeight || h;
-    c.width = Math.round(cw * dpr); c.height = Math.round(ch * dpr);
+    c.width = Math.round(cw * dpr * Z); c.height = Math.round(ch * dpr * Z); applyZoom();
     const g = c.getContext("2d"), sx = c.width / w, sy = c.height / h;
     g.clearRect(0, 0, c.width, c.height);
     if (showAll) {
@@ -340,6 +345,39 @@
     if (r.slices_seen.indexOf(sl) < 0) r.slices_seen.push(sl);
     drawPre();
   }
+  function applyZoom() {
+    const W = $("stack").clientWidth, H = $("stack").clientHeight;
+    let X = W / 2 - Z * zc[0] * W, Y = H / 2 - Z * zc[1] * H;
+    X = Math.min(0, Math.max(W - Z * W, X)); Y = Math.min(0, Math.max(H - Z * H, Y));
+    zc = [(W / 2 - X) / (Z * W), (H / 2 - Y) / (Z * H)];
+    ["in1", "in2"].forEach((id) => $(id).style.transform = "translate(" + X + "px," + Y + "px) scale(" + Z + ")");
+    document.querySelectorAll(".zb").forEach((b) => b.classList.toggle("sel", +b.dataset.z === Z));
+  }
+  function centreOn(k) {
+    const runs = curCase.outlines[k] && curCase.outlines[k][String(sl)];
+    if (!runs) return;
+    let sx = 0, sy = 0, n = 0;
+    for (let i = 0; i < runs.length; i += 2) for (let p = runs[i]; p < runs[i] + runs[i + 1]; p++) { sx += p % curCase.w; sy += Math.floor(p / curCase.w); n++; }
+    zc = [(sx / n + 0.5) / curCase.w, (sy / n + 0.5) / curCase.h]; applyZoom();
+  }
+  function setZoom(z) {
+    if (z > 1 && Z === 1) {                       // first zoom: centre on a visible outline, else keep the centre
+      const vis = curCase.options.filter((k) => !hidden[k] && curCase.outlines[k][String(sl)]);
+      Z = z; if (vis.length) { centreOn(vis[0]); } 
+    }
+    Z = z; draw();
+  }
+  document.querySelectorAll(".zb").forEach((b) => b.onclick = () => setZoom(+b.dataset.z));
+  $("viewer").addEventListener("mousedown", (e) => { if (Z > 1 && !paused) { drag = [e.clientX, e.clientY, zc[0], zc[1]]; dragged = false; } });
+  window.addEventListener("mousemove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag[0], dy = e.clientY - drag[1];
+    if (Math.abs(dx) + Math.abs(dy) > 4) dragged = true;
+    if (!dragged) return;
+    const W = $("stack").clientWidth, H = $("stack").clientHeight;
+    zc = [drag[2] - dx / (Z * W), drag[3] - dy / (Z * H)]; applyZoom();
+  });
+  window.addEventListener("mouseup", () => { drag = null; setTimeout(() => { dragged = false; }, 0); });
   function setSlice(v) { sl = Math.max(0, Math.min(curCase.n - 1, v)); $("slice").value = sl; draw(); }
   $("slice").oninput = (e) => setSlice(+e.target.value);
   $("viewer").addEventListener("wheel", (e) => { if (cur < 0 || paused) return; e.preventDefault(); setSlice(sl + (e.deltaY > 0 ? 1 : -1)); }, { passive: false });
@@ -366,7 +404,7 @@
   $("comment").oninput = (e) => { st.rec[order[cur]].comment = e.target.value; save(); };
   $("ov").addEventListener("click", (e) => {
     const r = st.rec[order[cur]];
-    if (paused || r.answer !== "none") return;
+    if (paused || r.answer !== "none" || dragged) return;
     const b = $("ov").getBoundingClientRect();
     const col = Math.floor((e.clientX - b.left) / b.width * curCase.w), row = Math.floor((e.clientY - b.top) / b.height * curCase.h);
     r.click = { col: col, row: row, slice: sl, x: curCase.x0 + col, y: curCase.y1 - 1 - row, z: curCase.z[sl] };
@@ -405,6 +443,8 @@
     if (e.key === "ArrowUp" || e.key === "ArrowRight") { e.preventDefault(); setSlice(sl + 1); }
     else if (e.key === "ArrowDown" || e.key === "ArrowLeft") { e.preventDefault(); setSlice(sl - 1); }
     else if (k === "p") setPause(true);
+    else if (k === "+" || k === "=") setZoom(Math.min(3, Z + 1));
+    else if (k === "-") setZoom(Math.max(1, Z - 1));
     else if (k === "h") { showAll = !showAll; $("showall").checked = showAll; draw(); }
     else if (k === "n") answer("none");
     else if (["a", "b", "c"].indexOf(k) >= 0 && curCase.options.indexOf(k.toUpperCase()) >= 0) answer(k.toUpperCase());
