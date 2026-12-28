@@ -36,6 +36,8 @@
   .opt { padding:12px; font-size:17px; border-radius:8px; border:0; cursor:pointer; color:#fff; font-weight:600; }
   .opt.A { background:#E3A33B; } .opt.B { background:#2F8F86; } .opt.C { background:#B05FA0; }
   .opt.none { background:#5b4a53; grid-column: span 2; }
+  .opt.sel { outline:4px solid var(--ink); outline-offset:2px; }
+  .opt.sel::after { content:"  \2713"; }
   .swatch { display:inline-block; width:12px; height:12px; border-radius:3px; vertical-align:middle; margin-right:3px; }
   .hint { color:var(--mute); font-size:13px; }
   .row { display:flex; gap:8px; margin:6px 0; flex-wrap:wrap; }
@@ -157,11 +159,12 @@
   const IDLE_MS = 30000;
   const COLORS = { A: [227, 163, 59], B: [47, 143, 134], C: [176, 95, 160] };
   const S = window.STUDY;
-  const KEY = "cids_reader_v1";
+  const KEY = "cids_reader|" + S.study + "|" + S.cases.join(",");   // progress kept per study version
   const order = [S.practice].concat(S.cases);
   const $ = (id) => document.getElementById(id);
   let st = load() || fresh();
-  let cur = -1, curCase = null, series = "sub", sl = 0, showAll = true, hidden = {};
+  const SERIES = S.series || ["sub", "post"];
+  let cur = -1, curCase = null, series = SERIES[0], sl = 0, showAll = true, hidden = {};
   let lastAct = null, paused = false;
 
   function fresh() {
@@ -325,6 +328,8 @@
   $("resetwin").onclick = () => { $("bri").value = 100; $("con").value = 100; draw(); };
   $("ser_sub").onclick = () => { series = "sub"; draw(); serBtns(); };
   $("ser_post").onclick = () => { series = "post"; draw(); serBtns(); };
+  if (SERIES.length < 2) { $("ser_sub").style.display = "none"; $("ser_post").style.display = "none";
+    $("ser_sub").previousElementSibling.style.display = "none"; }
   function serBtns() { $("ser_sub").classList.toggle("sel", series === "sub"); $("ser_post").classList.toggle("sel", series === "post"); }
   serBtns();
   $("showall").onchange = (e) => { showAll = e.target.checked; draw(); };
@@ -431,11 +436,11 @@
   $("ncases").textContent = S.cases.length;
   $("fname").textContent = fname();
   if (load()) {
-    const done = order.filter((l) => st.rec[l] && complete(st.rec[l])).length;
+    const done = S.cases.filter((l) => st.rec[l] && complete(st.rec[l])).length;
     $("resumebtn").style.display = "";
     $("startbtn").textContent = "Start again";
-    $("reader").value = st.reader;
-    $("resumeinfo").textContent = "Saved progress found: " + done + " of " + order.length + " cases answered.";
+    $("resumeinfo").textContent = "Saved progress found: " + done + " of " + S.cases.length + " cases answered" +
+      (st.rec[S.practice] && complete(st.rec[S.practice]) ? " (practice case done)." : ".");
   }
   window.__study = { csv: csv, state: () => st };
 })();
