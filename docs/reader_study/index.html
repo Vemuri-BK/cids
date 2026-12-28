@@ -453,6 +453,7 @@
 
   // ---------------------------------------------------------------- screens and saving
   function show(id) {
+    st.screen = id; save();
     ["welcome", "afterpractice", "done"].forEach((s) => $(s).classList.toggle("on", s === id));
     $("reading").classList.toggle("on", id === "reading");
     if (id !== "reading") $("prog").textContent = "";
@@ -500,6 +501,24 @@
     $("startbtn").textContent = "Start again";
     $("resumeinfo").textContent = "Saved progress found: " + done + " of " + S.cases.length + " cases answered" +
       (st.rec[S.practice] && complete(st.rec[S.practice]) ? " (practice case done)." : ".");
+  }
+  // ---------------------------------------------------------------- refresh-safe
+  const TAB = KEY + "|open";                 // set while this tab is in the study; survives a refresh, not a new opening
+  function markOpen() { try { sessionStorage.setItem(TAB, "1"); } catch (e) {} }
+  function flushWall() {
+    if (cur < 0 || wallStart === null) return;
+    const r = st.rec[order[cur]]; r.wall_ms += Date.now() - wallStart; wallStart = Date.now(); save();
+  }
+  window.addEventListener("pagehide", flushWall);
+  window.addEventListener("beforeunload", flushWall);
+  setInterval(() => { if (cur >= 0) save(); }, 5000);
+  ["startbtn", "resumebtn"].forEach((id) => $(id).addEventListener("click", markOpen));
+  let reopened = false;
+  try { reopened = sessionStorage.getItem(TAB) === "1"; } catch (e) {}
+  if (reopened && load()) {
+    if (st.screen === "afterpractice") show("afterpractice");
+    else if (st.screen === "done" || st.pos >= order.length) show("done");
+    else if (st.screen === "reading") showCase(Math.max(0, st.pos));
   }
   window.__study = { csv: csv, state: () => st };
 })();
