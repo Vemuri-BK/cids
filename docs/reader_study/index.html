@@ -23,8 +23,11 @@
   #reading.on { display:grid; grid-template-columns: 1fr 340px; gap:18px; padding:14px 18px; }
   #viewer { position:relative; background:#000; border-radius:8px; display:flex; align-items:center; justify-content:center;
             height: calc(100vh - 175px); min-height:420px; overflow:hidden; }
-  #stack { position:relative; }
-  #stack img, #stack canvas { position:absolute; left:0; top:0; width:100%; height:100%; image-rendering:auto; }
+  #viewer { gap:10px; }
+  .stk { position:relative; }
+  .stk img, .stk canvas { position:absolute; left:0; top:0; width:100%; height:100%; image-rendering:auto; }
+  .stk .cap { position:absolute; left:6px; top:-1px; transform:translateY(-100%); color:#ddd; font-size:13px; }
+  #viewer { padding-top:22px; }
   #pauseveil { position:absolute; inset:0; background:var(--wine); color:#fff; display:none; align-items:center;
                justify-content:center; flex-direction:column; font-size:22px; z-index:5; gap:14px; }
   #pauseveil.on { display:flex; }
@@ -82,16 +85,15 @@
 <div id="reading">
   <div>
     <div id="viewer">
-      <div id="stack"><img id="im" alt="MRI slice"><canvas id="ov"></canvas></div>
+      <div id="stack" class="stk"><span class="cap">Post-contrast (outlines, click here)</span><img id="im" alt="Post-contrast slice"><canvas id="ov"></canvas></div>
+      <div id="stack2" class="stk"><span class="cap">Pre-contrast (same slice)</span><img id="im2" alt="Pre-contrast slice"><canvas id="ov2"></canvas></div>
       <div id="pauseveil"><div>Paused</div><button class="btn light" id="resumepause">Continue</button></div>
     </div>
     <div class="ctrl">
       <span>Slice</span><input type="range" id="slice" min="0" max="0" value="0"><span id="slabel" style="min-width:70px"></span>
     </div>
     <div class="ctrl">
-      <span>Image:</span>
-      <button class="btn light" id="ser_sub">Subtraction</button>
-      <button class="btn light" id="ser_post">Post-contrast</button>
+      <label><input type="checkbox" id="showpre" checked> Show pre-contrast beside</label>
       <span style="margin-left:12px">Brightness</span><input type="range" id="bri" min="50" max="200" value="100">
       <span>Contrast</span><input type="range" id="con" min="50" max="250" value="100">
       <button class="btn light" id="resetwin">Reset</button>
@@ -163,8 +165,9 @@
   const order = [S.practice].concat(S.cases);
   const $ = (id) => document.getElementById(id);
   let st = load() || fresh();
-  const SERIES = S.series || ["sub", "post"];
-  let cur = -1, curCase = null, series = SERIES[0], sl = 0, showAll = true, hidden = {};
+  const SERIES = S.series || ["post"];
+  const HASPRE = SERIES.indexOf("pre") >= 0;
+  let cur = -1, curCase = null, series = "post", sl = 0, showPre = HASPRE, mouse = null, showAll = true, hidden = {};
   let lastAct = null, paused = false;
 
   function fresh() {
@@ -270,17 +273,32 @@
 
   // ---------------------------------------------------------------- drawing
   function layout() {
-    const v = $("viewer"), W = v.clientWidth - 10, H = v.clientHeight - 10;
+    const v = $("viewer"), two = showPre && HASPRE;
+    const W = (v.clientWidth - 20 - (two ? 10 : 0)) / (two ? 2 : 1), H = v.clientHeight - 32;
     const s = Math.min(W / curCase.w, H / curCase.h);
-    $("stack").style.width = Math.floor(curCase.w * s) + "px";
-    $("stack").style.height = Math.floor(curCase.h * s) + "px";
+    ["stack", "stack2"].forEach((id) => { $(id).style.width = Math.floor(curCase.w * s) + "px";
+      $(id).style.height = Math.floor(curCase.h * s) + "px"; });
+    $("stack2").style.display = two ? "" : "none";
+  }
+  function drawPre() {
+    if (!(showPre && HASPRE) || !curCase) return;
+    const c = $("ov2"), dpr = window.devicePixelRatio || 1;
+    c.width = Math.round((c.clientWidth || curCase.w) * dpr); c.height = Math.round((c.clientHeight || curCase.h) * dpr);
+    const g = c.getContext("2d"); g.clearRect(0, 0, c.width, c.height);
+    const cross = (fx, fy, col, L) => { const x = fx * c.width, y = fy * c.height; g.strokeStyle = col; g.lineWidth = 2 * dpr;
+      g.beginPath(); g.moveTo(x - L, y); g.lineTo(x + L, y); g.moveTo(x, y - L); g.lineTo(x, y + L); g.stroke(); };
+    if (mouse) cross(mouse[0], mouse[1], "rgb(80,230,255)", 8 * dpr);
+    const r = st.rec[order[cur]];
+    if (r && r.click && r.click.slice === sl) cross((r.click.col + 0.5) / curCase.w, (r.click.row + 0.5) / curCase.h, "rgb(255,40,40)", 9 * dpr);
   }
   window.addEventListener("resize", () => { if (curCase && cur >= 0) { layout(); draw(); } });
   function pad3(n) { return ("00" + n).slice(-3); }
   function draw() {
     const label = order[cur];
     $("im").src = "img/" + label + "/" + series + "_" + pad3(sl) + ".jpg";
-    $("im").style.filter = "brightness(" + $("bri").value / 100 + ") contrast(" + $("con").value / 100 + ")";
+    const filt = "brightness(" + $("bri").value / 100 + ") contrast(" + $("con").value / 100 + ")";
+    $("im").style.filter = filt;
+    if (showPre && HASPRE) { $("im2").src = "img/" + label + "/pre_" + pad3(sl) + ".jpg"; $("im2").style.filter = filt; }
     $("slabel").textContent = (sl + 1) + " / " + curCase.n;
     const c = $("ov"), w = curCase.w, h = curCase.h;
     const dpr = window.devicePixelRatio || 1, cw = c.clientWidth || w, ch = c.clientHeight || h;
@@ -320,18 +338,18 @@
       g.beginPath(); g.moveTo(cx - L, cy); g.lineTo(cx + L, cy); g.moveTo(cx, cy - L); g.lineTo(cx, cy + L); g.stroke();
     }
     if (r.slices_seen.indexOf(sl) < 0) r.slices_seen.push(sl);
+    drawPre();
   }
   function setSlice(v) { sl = Math.max(0, Math.min(curCase.n - 1, v)); $("slice").value = sl; draw(); }
   $("slice").oninput = (e) => setSlice(+e.target.value);
   $("viewer").addEventListener("wheel", (e) => { if (cur < 0 || paused) return; e.preventDefault(); setSlice(sl + (e.deltaY > 0 ? 1 : -1)); }, { passive: false });
   $("bri").oninput = $("con").oninput = () => draw();
   $("resetwin").onclick = () => { $("bri").value = 100; $("con").value = 100; draw(); };
-  $("ser_sub").onclick = () => { series = "sub"; draw(); serBtns(); };
-  $("ser_post").onclick = () => { series = "post"; draw(); serBtns(); };
-  if (SERIES.length < 2) { $("ser_sub").style.display = "none"; $("ser_post").style.display = "none";
-    $("ser_sub").previousElementSibling.style.display = "none"; }
-  function serBtns() { $("ser_sub").classList.toggle("sel", series === "sub"); $("ser_post").classList.toggle("sel", series === "post"); }
-  serBtns();
+  if (!HASPRE) $("showpre").parentElement.style.display = "none";
+  $("showpre").onchange = (e) => { showPre = e.target.checked; layout(); draw(); };
+  $("ov").addEventListener("mousemove", (e) => { const b = $("ov").getBoundingClientRect();
+    mouse = [(e.clientX - b.left) / b.width, (e.clientY - b.top) / b.height]; drawPre(); });
+  $("ov").addEventListener("mouseleave", () => { mouse = null; drawPre(); });
   $("showall").onchange = (e) => { showAll = e.target.checked; draw(); };
 
   // ---------------------------------------------------------------- answers

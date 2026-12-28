@@ -10,7 +10,7 @@ CASE RULE (fixed before any reader answer; development data = SegResNet training
 Within each group the patients are drawn at random (seed 2027) after removing the --exclude patients (cases shown in
 the slides). The 25 study cases are shown in one fixed random order (seed 2027). The reader never sees the group,
 the patient ID or any expert outline: cases are renamed case01..case25; the key stays on the server (key.csv).
-What the reader sees per case: axial post-contrast (post1) slices, every --step mm, and up to three
+What the reader sees per case: axial post-contrast (post1) slices with the pre-contrast slice beside it, every --step mm, and up to three
 outlines from the system's own candidates: A = Tree Jury mask (kept blobs), B / C = best / second-best rejected blob.
 Clicks come back as voxel indices in the 1 mm cache space (x, y, z), so they can be fed to the 5 mm click rule.
 Outputs (<out>): key.csv (server only), selection.json, Breast_MRI_reading_study/ (index.html, How_to_take_part.pdf,
@@ -163,8 +163,9 @@ def export_case(label, img, lab, kept, rejected, out_pkg, step=2, quality=85):
         if len(zz) and not any(z in zs for z in zz):
             zs.append(int(zz[len(zz) // 2]))
     zs = sorted(set(zs))
-    series = {"post": window_u8(img[1], body)}          # post-contrast only: the cache scales pre and post separately,
-    # so post - pre is not a true subtraction (enhancement cancels where both channels saturate)
+    series = {"post": window_u8(img[1], body), "pre": window_u8(img[0], body)}
+    # shown side by side, each with its own window. No subtraction: the cache scales pre and post separately, so
+    # post - pre is not a true subtraction (enhancement cancels in some scans)
     d = out_pkg / "img" / label
     d.mkdir(parents=True, exist_ok=True)
     for i, z in enumerate(zs):
@@ -267,7 +268,7 @@ def main(argv=None):
     key.to_csv(out / "key.csv", index=False)
     order = [l for l in key.label if l != "practice"]
     (pkg / "data" / "manifest.js").write_text("window.STUDY=" + json.dumps(dict(
-        study="CIDS reader study v2", practice="practice", cases=order, step_mm=a.step, series=["post"])) + ";\n")
+        study="CIDS reader study v3", practice="practice", cases=order, step_mm=a.step, series=["post", "pre"])) + ";\n")
     tool = Path(a.tool).expanduser()
     shutil.copy(tool, pkg / "index.html")
     for f in [a.sheet] + [s.strip() for s in a.extra.split(",") if s.strip()]:

@@ -146,6 +146,8 @@ def test_end_to_end_package_has_no_ids_or_expert(tmp_path, monkeypatch):
         text = "".join(z.read(n).decode(errors="ignore") for n in names if n.endswith((".js", ".html")))
         assert "duke_" not in text
         assert sum(n.endswith(".jpg") for n in names) > 0
+        assert any("/pre_" in n for n in names) and any("/post_" in n for n in names)
+        assert not any("/sub_" in n for n in names)
     pkg = out / R.PKG
     case = (pkg / "data" / "case01.js").read_text()
     assert '"outlines"' in case and '"x0"' in case
