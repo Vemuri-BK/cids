@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Breast MRI reading study</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --wine:#5A1E3D; --wine2:#7D2A52; --rose:#F7EEF2; --teal:#2F8F86; --amber:#E3A33B; --ink:#2A1420; --mute:#7a6470; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Calibri, "Segoe UI", Arial, sans-serif; color:var(--ink); background:#fff; }
+  header { background:var(--wine); color:#fff; padding:10px 18px; display:flex; align-items:center; gap:16px; }
+  header h1 { font-family: Cambria, Georgia, serif; font-size:20px; margin:0; font-weight:600; }
+  header .prog { margin-left:auto; font-size:15px; opacity:.9; }
+  .screen { display:none; padding:24px; max-width:1200px; margin:0 auto; }
+  .screen.on { display:block; }
+  .card { background:var(--rose); border-radius:10px; padding:18px 22px; margin:12px 0; }
+  .btn { border:0; border-radius:8px; padding:10px 18px; font-size:16px; cursor:pointer; background:var(--wine2); color:#fff; }
+  .btn:disabled { opacity:.35; cursor:not-allowed; }
+  .btn.light { background:#e9dbe2; color:var(--ink); }
+  .btn.teal { background:var(--teal); }
+  .btn.sel { outline:3px solid var(--ink); outline-offset:2px; }
+  #reading { display:none; }
+  #reading.on { display:grid; grid-template-columns: 1fr 340px; gap:18px; padding:14px 18px; }
+  #viewer { position:relative; background:#000; border-radius:8px; display:flex; align-items:center; justify-content:center;
+            height: calc(100vh - 175px); min-height:420px; overflow:hidden; }
+  #stack { position:relative; }
+  #stack img, #stack canvas { position:absolute; left:0; top:0; width:100%; height:100%; image-rendering:auto; }
+  #stack canvas { image-rendering: pixelated; }
+  #pauseveil { position:absolute; inset:0; background:var(--wine); color:#fff; display:none; align-items:center;
+               justify-content:center; flex-direction:column; font-size:22px; z-index:5; gap:14px; }
+  #pauseveil.on { display:flex; }
+  .ctrl { display:flex; gap:10px; align-items:center; margin-top:8px; flex-wrap:wrap; font-size:14px; }
+  .ctrl input[type=range] { accent-color: var(--wine2); }
+  #slice { flex:1; min-width:200px; }
+  .panel h3 { font-family: Cambria, Georgia, serif; color:var(--wine); margin:6px 0 8px; font-size:18px; }
+  .opts { display:grid; grid-template-columns: 1fr 1fr; gap:8px; }
+  .opt { padding:12px; font-size:17px; border-radius:8px; border:0; cursor:pointer; color:#fff; font-weight:600; }
+  .opt.A { background:#E3A33B; } .opt.B { background:#2F8F86; } .opt.C { background:#B05FA0; }
+  .opt.none { background:#5b4a53; grid-column: span 2; }
+  .swatch { display:inline-block; width:12px; height:12px; border-radius:3px; vertical-align:middle; margin-right:3px; }
+  .hint { color:var(--mute); font-size:13px; }
+  .row { display:flex; gap:8px; margin:6px 0; flex-wrap:wrap; }
+  textarea { width:100%; height:54px; font-family:inherit; font-size:14px; border-radius:6px; border:1px solid #d9c6cf; padding:6px; }
+  #clickbox { display:none; }
+  #clickbox.on { display:block; }
+  .tag { display:inline-block; background:var(--amber); color:#fff; border-radius:5px; padding:2px 8px; font-size:13px; }
+  table.sum { border-collapse:collapse; } table.sum td { padding:3px 10px; }
+  kbd { background:#eee; border-radius:3px; padding:0 5px; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Breast MRI reading study</h1>
+  <span class="prog" id="prog"></span>
+</header>
+
+<div class="screen on" id="welcome">
+  <div class="card">
+    <h2 style="font-family:Cambria,Georgia,serif;color:var(--wine);margin-top:0">Welcome, and thank you</h2>
+    <p>You will see <b id="ncases">25</b> breast MRI scans, one at a time. For each scan, the computer shows up to three
+       coloured outlines (<span class="swatch" style="background:#E3A33B"></span>A, <span class="swatch" style="background:#2F8F86"></span>B,
+       <span class="swatch" style="background:#B05FA0"></span>C) of places it thinks could be the tumour.</p>
+    <ol>
+      <li><b>Choose</b> the outline that shows the tumour, or <b>None of these</b>. Then say if you are <b>sure</b> or <b>unsure</b>.</li>
+      <li>Only if you chose <b>None of these</b>: <b>click once</b> in the centre of the tumour (or tick "I cannot see a tumour").</li>
+    </ol>
+    <p>Please answer as you would in normal practice. There are no trick questions; some scans have no correct outline at all.
+       Outline A is the computer's own first choice.</p>
+    <p class="hint">Scroll with the mouse wheel or the arrow keys to move through the slices. Your time is recorded only while you
+       are active on this page; use <b>Pause</b> for any interruption. Your answers are saved in this browser as you go, so you can
+       close it and continue later on the same computer.</p>
+    <p>Your initials (optional): <input id="reader" maxlength="12" style="font-size:16px;padding:4px 8px;width:110px"></p>
+    <div class="row">
+      <button class="btn" id="startbtn">Start with the practice case</button>
+      <button class="btn light" id="resumebtn" style="display:none">Continue where I stopped</button>
+    </div>
+    <p class="hint" id="resumeinfo"></p>
+  </div>
+</div>
+
+<div id="reading">
+  <div>
+    <div id="viewer">
+      <div id="stack"><img id="im" alt="MRI slice"><canvas id="ov"></canvas></div>
+      <div id="pauseveil"><div>Paused</div><button class="btn light" id="resumepause">Continue</button></div>
+    </div>
+    <div class="ctrl">
+      <span>Slice</span><input type="range" id="slice" min="0" max="0" value="0"><span id="slabel" style="min-width:70px"></span>
+    </div>
+    <div class="ctrl">
+      <span>Image:</span>
+      <button class="btn light" id="ser_sub">Subtraction</button>
+      <button class="btn light" id="ser_post">Post-contrast</button>
+      <span style="margin-left:12px">Brightness</span><input type="range" id="bri" min="50" max="200" value="100">
+      <span>Contrast</span><input type="range" id="con" min="50" max="250" value="100">
+      <button class="btn light" id="resetwin">Reset</button>
+    </div>
+    <div class="ctrl" id="showrow">
+      <span>Show outlines:</span>
+      <label><input type="checkbox" id="showall" checked> all (<kbd>H</kbd> to hide)</label>
+      <span id="jumps"></span>
+    </div>
+  </div>
+  <div class="panel">
+    <div id="casetitle" style="font-size:15px;color:var(--mute)"></div>
+    <h3>1. Which outline shows the tumour?</h3>
+    <div class="opts" id="opts"></div>
+    <h3 style="margin-top:14px">How sure are you?</h3>
+    <div class="row">
+      <button class="btn light" id="sure">Sure</button>
+      <button class="btn light" id="unsure">Unsure</button>
+    </div>
+    <div id="clickbox">
+      <h3 style="margin-top:14px">2. Click once in the centre of the tumour</h3>
+      <div class="hint">Move to the slice where the tumour looks largest and click its centre. Click again to move it.</div>
+      <div id="clickinfo" style="margin:6px 0"></div>
+      <label><input type="checkbox" id="notumour"> I cannot see a tumour on this scan</label>
+    </div>
+    <h3 style="margin-top:14px">Comment (optional)</h3>
+    <textarea id="comment" placeholder="Anything unusual about this case"></textarea>
+    <div class="row" style="margin-top:12px">
+      <button class="btn light" id="back">Back</button>
+      <button class="btn" id="next" disabled>Next case</button>
+      <button class="btn teal" id="pause">Pause</button>
+    </div>
+    <div class="hint" id="needs"></div>
+    <div class="hint" style="margin-top:10px">Keys: <kbd>&uarr;</kbd><kbd>&darr;</kbd> slices, <kbd>A</kbd><kbd>B</kbd><kbd>C</kbd><kbd>N</kbd> answer, <kbd>H</kbd> hide outlines, <kbd>P</kbd> pause</div>
+  </div>
+</div>
+
+<div class="screen" id="afterpractice">
+  <div class="card">
+    <h2 style="font-family:Cambria,Georgia,serif;color:var(--wine);margin-top:0">Practice finished</h2>
+    <p>That was the practice case; it is not counted. The real cases start now. Take your time, and use Pause if you are interrupted.</p>
+    <button class="btn" id="gostudy">Start the real cases</button>
+  </div>
+</div>
+
+<div class="screen" id="done">
+  <div class="card">
+    <h2 style="font-family:Cambria,Georgia,serif;color:var(--wine);margin-top:0">All cases done. Thank you!</h2>
+    <p>Please press the button below. It saves one small file (<b id="fname"></b>) in your Downloads folder.
+       Please send that file back by email. It holds only your answers, clicks and times.</p>
+    <p>Any overall comment on the tool or the outlines (optional):</p>
+    <textarea id="overall" style="height:80px"></textarea>
+    <div class="row" style="margin-top:10px">
+      <button class="btn" id="download">Save my answers file</button>
+      <button class="btn light" id="review">Go back to the cases</button>
+    </div>
+    <p class="hint" id="saved"></p>
+  </div>
+</div>
+
+<script src="data/manifest.js"></script>
+<script>
+(function () {
+  "use strict";
+  const IDLE_MS = 30000;
+  const COLORS = { A: [227, 163, 59], B: [47, 143, 134], C: [176, 95, 160] };
+  const S = window.STUDY;
+  const KEY = "cids_reader_v1";
+  const order = [S.practice].concat(S.cases);
+  const $ = (id) => document.getElementById(id);
+  let st = load() || fresh();
+  let cur = -1, curCase = null, series = "sub", sl = 0, showAll = true, hidden = {};
+  let lastAct = null, paused = false;
+
+  function fresh() {
+    const rec = {};
+    order.forEach((l) => rec[l] = { answer: "", confidence: "", click: null, n_clicks: 0, no_tumour: false, comment: "",
+      active_ms: 0, wall_ms: 0, idle_gaps: 0, n_pauses: 0, n_visits: 0, slices_seen: [], first_answer_ms: null,
+      started: "", finished: "" });
+    return { reader: "", pos: 0, rec: rec, overall: "", created: new Date().toISOString() };
+  }
+  function load() { try { const s = JSON.parse(localStorage.getItem(KEY)); return s && s.rec ? s : null; } catch (e) { return null; } }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (e) {} }
+
+  // ---------------------------------------------------------------- timing (active time only)
+  function act() {
+    if (cur < 0 || paused) return;
+    const now = performance.now(), r = st.rec[order[cur]];
+    if (lastAct !== null) {
+      const gap = now - lastAct;
+      if (gap <= IDLE_MS) r.active_ms += gap; else r.idle_gaps += 1;
+    }
+    lastAct = now;
+  }
+  let wallStart = null;
+  function leaveCase() {
+    if (cur < 0) return;
+    act();
+    const r = st.rec[order[cur]];
+    if (wallStart !== null) r.wall_ms += Date.now() - wallStart;
+    wallStart = null; lastAct = null;
+    r.finished = new Date().toISOString();
+    save();
+  }
+  function setPause(on) {
+    if (cur < 0 || on === paused) return;
+    if (on) { act(); paused = true; lastAct = null; st.rec[order[cur]].n_pauses += 1; save(); }
+    else { paused = false; lastAct = performance.now(); }
+    $("pauseveil").classList.toggle("on", paused);
+  }
+  ["mousemove", "mousedown", "wheel", "keydown", "touchstart"].forEach((ev) =>
+    document.addEventListener(ev, () => act(), { passive: true }));
+  document.addEventListener("visibilitychange", () => { if (document.hidden) setPause(true); });
+
+  // ---------------------------------------------------------------- loading a case
+  function loadScript(label, cb) {
+    if (window.CASES && window.CASES[label]) return cb();
+    const s = document.createElement("script");
+    s.src = "data/" + label + ".js";
+    s.onload = cb;
+    s.onerror = () => alert("Could not load " + label + ". Please keep all files of the folder together.");
+    document.body.appendChild(s);
+  }
+  function unrle(runs, n) {
+    const m = new Uint8Array(n);
+    for (let i = 0; i < runs.length; i += 2) m.fill(1, runs[i], runs[i] + runs[i + 1]);
+    return m;
+  }
+  function showCase(i) {
+    leaveCase();
+    cur = i; st.pos = i; save();
+    const label = order[i];
+    loadScript(label, () => {
+      curCase = window.CASES[label];
+      const r = st.rec[label];
+      r.n_visits += 1; if (!r.started) r.started = new Date().toISOString();
+      wallStart = Date.now(); lastAct = performance.now(); paused = false;
+      $("pauseveil").classList.remove("on");
+      hidden = {}; showAll = true; $("showall").checked = true;
+      sl = curCase.start;
+      $("slice").max = curCase.n - 1; $("slice").value = sl;
+      $("casetitle").innerHTML = (label === S.practice ? '<span class="tag">Practice case</span>' :
+        "Case " + (S.cases.indexOf(label) + 1) + " of " + S.cases.length);
+      $("prog").textContent = label === S.practice ? "Practice" : "Case " + (S.cases.indexOf(label) + 1) + " / " + S.cases.length;
+      show("reading");
+      buildOptions(); buildJumps(); layout(); draw(); refresh();
+      $("comment").value = r.comment;
+      $("notumour").checked = r.no_tumour;
+    });
+  }
+  function buildOptions() {
+    const box = $("opts"); box.innerHTML = "";
+    curCase.options.concat(["none"]).forEach((k) => {
+      const b = document.createElement("button");
+      b.className = "opt " + k; b.id = "opt_" + k;
+      b.textContent = k === "none" ? "None of these" : "Outline " + k;
+      b.onclick = () => answer(k);
+      box.appendChild(b);
+    });
+  }
+  function buildJumps() {
+    const j = $("jumps"); j.innerHTML = "";
+    curCase.options.forEach((k) => {
+      const lab = document.createElement("label");
+      lab.innerHTML = ' <input type="checkbox" checked data-k="' + k + '"> <span class="swatch" style="background:rgb(' + COLORS[k] + ')"></span>' + k;
+      lab.querySelector("input").onchange = (e) => { hidden[k] = !e.target.checked; draw(); };
+      const go = document.createElement("button"); go.className = "btn light"; go.style.padding = "3px 8px"; go.style.fontSize = "13px";
+      go.textContent = "go to " + k; go.onclick = () => { const zs = Object.keys(curCase.outlines[k]).map(Number);
+        if (zs.length) { let best = zs[0], ba = -1; zs.forEach((z) => { const a = area(curCase.outlines[k][z]); if (a > ba) { ba = a; best = z; } }); setSlice(best); } };
+      j.appendChild(lab); j.appendChild(go);
+    });
+  }
+  function area(runs) { let a = 0; for (let i = 1; i < runs.length; i += 2) a += runs[i]; return a; }
+
+  // ---------------------------------------------------------------- drawing
+  function layout() {
+    const v = $("viewer"), W = v.clientWidth - 10, H = v.clientHeight - 10;
+    const s = Math.min(W / curCase.w, H / curCase.h);
+    $("stack").style.width = Math.floor(curCase.w * s) + "px";
+    $("stack").style.height = Math.floor(curCase.h * s) + "px";
+    const c = $("ov"); c.width = curCase.w; c.height = curCase.h;
+  }
+  window.addEventListener("resize", () => { if (curCase && cur >= 0) { layout(); draw(); } });
+  function pad3(n) { return ("00" + n).slice(-3); }
+  function draw() {
+    const label = order[cur];
+    $("im").src = "img/" + label + "/" + series + "_" + pad3(sl) + ".jpg";
+    $("im").style.filter = "brightness(" + $("bri").value / 100 + ") contrast(" + $("con").value / 100 + ")";
+    $("slabel").textContent = (sl + 1) + " / " + curCase.n;
+    const c = $("ov"), g = c.getContext("2d"), w = curCase.w, h = curCase.h;
+    const img = g.createImageData(w, h), d = img.data;
+    if (showAll) {
+      curCase.options.forEach((k) => {
+        if (hidden[k]) return;
+        const runs = curCase.outlines[k][String(sl)];
+        if (!runs) return;
+        const m = unrle(runs, w * h), col = COLORS[k];
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+          const p = y * w + x;
+          if (!m[p]) continue;
+          if (x === 0 || y === 0 || x === w - 1 || y === h - 1 || !m[p - 1] || !m[p + 1] || !m[p - w] || !m[p + w]) {
+            d[4 * p] = col[0]; d[4 * p + 1] = col[1]; d[4 * p + 2] = col[2]; d[4 * p + 3] = 255;
+          }
+        }
+      });
+    }
+    const r = st.rec[label];
+    if (r.click && r.click.slice === sl) {
+      const cx = r.click.col, cy = r.click.row;
+      for (let t = -4; t <= 4; t++) {
+        [[cx + t, cy], [cx, cy + t]].forEach(([x, y]) => { if (x >= 0 && y >= 0 && x < w && y < h) {
+          const p = 4 * (y * w + x); d[p] = 255; d[p + 1] = 40; d[p + 2] = 40; d[p + 3] = 255; } });
+      }
+    }
+    g.putImageData(img, 0, 0);
+    if (r.slices_seen.indexOf(sl) < 0) r.slices_seen.push(sl);
+  }
+  function setSlice(v) { sl = Math.max(0, Math.min(curCase.n - 1, v)); $("slice").value = sl; draw(); }
+  $("slice").oninput = (e) => setSlice(+e.target.value);
+  $("viewer").addEventListener("wheel", (e) => { if (cur < 0 || paused) return; e.preventDefault(); setSlice(sl + (e.deltaY > 0 ? 1 : -1)); }, { passive: false });
+  $("bri").oninput = $("con").oninput = () => draw();
+  $("resetwin").onclick = () => { $("bri").value = 100; $("con").value = 100; draw(); };
+  $("ser_sub").onclick = () => { series = "sub"; draw(); serBtns(); };
+  $("ser_post").onclick = () => { series = "post"; draw(); serBtns(); };
+  function serBtns() { $("ser_sub").classList.toggle("sel", series === "sub"); $("ser_post").classList.toggle("sel", series === "post"); }
+  serBtns();
+  $("showall").onchange = (e) => { showAll = e.target.checked; draw(); };
+
+  // ---------------------------------------------------------------- answers
+  function answer(k) {
+    const r = st.rec[order[cur]];
+    r.answer = k;
+    if (r.first_answer_ms === null) { act(); r.first_answer_ms = r.active_ms; }
+    if (k !== "none") { r.click = null; r.no_tumour = false; $("notumour").checked = false; }
+    save(); refresh(); draw();
+  }
+  $("sure").onclick = () => { st.rec[order[cur]].confidence = "sure"; save(); refresh(); };
+  $("unsure").onclick = () => { st.rec[order[cur]].confidence = "unsure"; save(); refresh(); };
+  $("notumour").onchange = (e) => { const r = st.rec[order[cur]]; r.no_tumour = e.target.checked; if (r.no_tumour) r.click = null; save(); refresh(); draw(); };
+  $("comment").oninput = (e) => { st.rec[order[cur]].comment = e.target.value; save(); };
+  $("ov").addEventListener("click", (e) => {
+    const r = st.rec[order[cur]];
+    if (paused || r.answer !== "none") return;
+    const b = $("ov").getBoundingClientRect();
+    const col = Math.floor((e.clientX - b.left) / b.width * curCase.w), row = Math.floor((e.clientY - b.top) / b.height * curCase.h);
+    r.click = { col: col, row: row, slice: sl, x: curCase.x0 + col, y: curCase.y1 - 1 - row, z: curCase.z[sl] };
+    r.n_clicks += 1; r.no_tumour = false; $("notumour").checked = false;
+    save(); refresh(); draw();
+  });
+  function complete(r) { return r.answer && r.confidence && (r.answer !== "none" || r.click || r.no_tumour); }
+  function refresh() {
+    const r = st.rec[order[cur]];
+    curCase.options.concat(["none"]).forEach((k) => $("opt_" + k).classList.toggle("sel", r.answer === k));
+    $("sure").classList.toggle("sel", r.confidence === "sure");
+    $("unsure").classList.toggle("sel", r.confidence === "unsure");
+    $("clickbox").classList.toggle("on", r.answer === "none");
+    $("viewer").style.cursor = r.answer === "none" ? "crosshair" : "default";
+    $("clickinfo").textContent = r.click ? "Click saved on slice " + (r.click.slice + 1) + "." : (r.no_tumour ? "" : "No click yet.");
+    $("next").disabled = !complete(r);
+    $("next").textContent = cur === order.length - 1 ? "Finish" : "Next case";
+    const miss = [];
+    if (!r.answer) miss.push("choose an answer"); if (!r.confidence) miss.push("sure / unsure");
+    if (r.answer === "none" && !r.click && !r.no_tumour) miss.push("one click on the tumour");
+    $("needs").textContent = miss.length ? "Still needed: " + miss.join(", ") : "";
+    $("back").disabled = cur <= 1;
+  }
+  $("next").onclick = () => {
+    if (cur === 0) { leaveCase(); cur = -1; show("afterpractice"); return; }
+    if (cur === order.length - 1) { leaveCase(); cur = -1; st.pos = order.length; save(); show("done"); return; }
+    showCase(cur + 1);
+  };
+  $("back").onclick = () => { if (cur > 1) showCase(cur - 1); };
+  $("pause").onclick = () => setPause(true);
+  $("resumepause").onclick = () => setPause(false);
+  document.addEventListener("keydown", (e) => {
+    if (cur < 0 || e.target.tagName === "TEXTAREA" || e.target.tagName === "INPUT" && e.target.type === "text") return;
+    const k = e.key.toLowerCase();
+    if (paused) { if (k === "p") setPause(false); return; }
+    if (e.key === "ArrowUp" || e.key === "ArrowRight") { e.preventDefault(); setSlice(sl + 1); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowLeft") { e.preventDefault(); setSlice(sl - 1); }
+    else if (k === "p") setPause(true);
+    else if (k === "h") { showAll = !showAll; $("showall").checked = showAll; draw(); }
+    else if (k === "n") answer("none");
+    else if (["a", "b", "c"].indexOf(k) >= 0 && curCase.options.indexOf(k.toUpperCase()) >= 0) answer(k.toUpperCase());
+  });
+
+  // ---------------------------------------------------------------- screens and saving
+  function show(id) {
+    ["welcome", "afterpractice", "done"].forEach((s) => $(s).classList.toggle("on", s === id));
+    $("reading").classList.toggle("on", id === "reading");
+    if (id !== "reading") $("prog").textContent = "";
+  }
+  function csv() {
+    const cols = ["reader", "case", "practice", "answer", "confidence", "no_tumour", "click_slice", "click_col", "click_row",
+      "click_x", "click_y", "click_z", "n_clicks", "active_s", "wall_s", "first_answer_s", "idle_gaps_over_30s", "n_pauses",
+      "n_visits", "n_slices_seen", "started", "finished", "comment"];
+    const q = (v) => { v = v === null || v === undefined ? "" : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+    const lines = [cols.join(",")];
+    order.forEach((l) => {
+      const r = st.rec[l], c = r.click || {};
+      lines.push([st.reader, l, l === S.practice ? 1 : 0, r.answer, r.confidence, r.no_tumour ? 1 : 0, c.slice !== undefined ? c.slice + 1 : "",
+        c.col, c.row, c.x, c.y, c.z, r.n_clicks, (r.active_ms / 1000).toFixed(1), (r.wall_ms / 1000).toFixed(1),
+        r.first_answer_ms === null ? "" : (r.first_answer_ms / 1000).toFixed(1), r.idle_gaps, r.n_pauses, r.n_visits,
+        r.slices_seen.length, r.started, r.finished, r.comment].map(q).join(","));
+    });
+    lines.push(["#overall_comment", q(st.overall)].join(","));
+    lines.push(["#study", q(S.study), "created", st.created, "saved", new Date().toISOString()].join(","));
+    return lines.join("\n") + "\n";
+  }
+  function fname() { return "reading_study_answers_" + (st.reader || "reader").replace(/[^A-Za-z0-9]/g, "") + ".csv"; }
+  $("download").onclick = () => {
+    st.overall = $("overall").value; save();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([csv()], { type: "text/csv" }));
+    a.download = fname(); document.body.appendChild(a); a.click(); a.remove();
+    $("saved").textContent = "Saved as " + fname() + " in your Downloads folder. Please email it back. You may now close this page.";
+  };
+  $("review").onclick = () => showCase(order.length - 1);
+  $("gostudy").onclick = () => showCase(1);
+  $("startbtn").onclick = () => {
+    if (load() && !confirm("Start again from the beginning? Earlier answers in this browser will be cleared.")) return;
+    st = fresh(); st.reader = $("reader").value.trim(); save(); showCase(0);
+  };
+  $("resumebtn").onclick = () => {
+    if ($("reader").value.trim()) st.reader = $("reader").value.trim();
+    if (st.pos >= order.length) show("done"); else showCase(Math.max(0, st.pos));
+  };
+  $("ncases").textContent = S.cases.length;
+  $("fname").textContent = fname();
+  if (load()) {
+    const done = order.filter((l) => st.rec[l] && complete(st.rec[l])).length;
+    $("resumebtn").style.display = "";
+    $("startbtn").textContent = "Start again";
+    $("reader").value = st.reader;
+    $("resumeinfo").textContent = "Saved progress found: " + done + " of " + order.length + " cases answered.";
+  }
+  window.__study = { csv: csv, state: () => st };
+})();
+</script>
+</body>
+</html>
