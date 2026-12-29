@@ -1,36 +1,12 @@
-"""S24A: ONE run of the frozen two-mode system on the MAMA-MIA test split (306), SegResNet part (plan v4, Section 4b).
-
-Plan v4 (29 Dec 2026, option C), fixed before this script was run:
-  AUTOMATIC mode  Finder (SegResNet-100) -> Relational Jury                 (frozen S22A relational_jury.pt)
-  ASSISTED mode   Finder -> Independent Jury (B0_rad, s3o frozen) -> Self-Check (Model D, 7 + 6 signals, target
-                  Dice < 0.1, fitted HERE on the Independent Jury's out-of-fold signals of all 1,080 training patients)
-                  -> top 10% get help: Choose (A = jury mask, B / C = best / second rejected blob; simulated reader
-                  picks the best option if its Dice >= 0.5, else 'none') -> Click (deepest interior point of the expert
-                  tumour, S3t click; Finder blob within 5 mm, else frozen nnInteractive v1.0 on post1)
-  E1 (primary)    mean Dice, Relational Jury - raw SegResNet mask; paired patient bootstrap 5,000; CI lower > 0
-  E2 (primary)    complete failures (Dice < 0.1) after Choose / Click on the 10% queue vs the same pipeline with no
-                  help; paired bootstrap 95% CI of the count difference, upper < 0
-  Holm over E1, E2. Everything else is secondary (no pass / fail): both juries in both roles, Basic Self-Check,
-  Click-only, budgets 5 / 10 / 15 / 20 / 30 / 100%, Dice / Jaccard / HD95 / NSD@2mm, exact McNemar, Self-Check capture
-  and AUROC, answers (size, AJCC category, weighted kappa, per class, always-T2, volume, error types), comparators
-  (raw, largest component, keep-all), per hospital, Tsai & Lee comparison (poor masks caught at 52% referral),
-  CPU runtime of the plug-in.
-Disclosure: the MAMA-MIA test split was scored in November 2026 with earlier, discarded pipeline versions (S3o / S3t).
-Yunnan and AMBL remain the untouched tests. Nothing below may change after this run.
+"""S24A: one-time run of the frozen system on the MAMA-MIA test split (SegResNet).
 
 Steps
-  --step freeze  cids env, CPU. Test images / masks NOT read. Checks: b0_rad.pkl md5 = S3o manifest; relational_jury.pt,
-                 self_check.pkl, basic_self_check.pkl md5 = S22A manifest; frozen Relational Jury reproduces S19A
-                 validation Dice for all 120; the Self-Check signal code reproduces S11E.2's out-of-fold Model D risk
-                 for all 1,080. Fits indep_self_check.pkl (D) and indep_basic_self_check.pkl; writes frozen/manifest.json
-                 (md5 of every model and input, plan file md5 if --plan) and test_plan.json.
-  --step nni     nnInteractive env, GPU. For every test patient whose S3t deep click is more than 5 mm from every
-                 SegResNet blob: one nnInteractive point on post1 -> nni_masks/<id>.npz, nni_clicks.csv (resumable).
-  --step test    cids env, CPU. Runs ONCE (done.json); refuses if any frozen input changed. All parity checks run
-                 before any metric is written or printed.
+  --step freeze  cids env, CPU (no test images read)
+  --step nni     nnInteractive env, GPU
+  --step test    cids env, CPU; runs once (done.json)
 Usage (server)
   source ~/venvs/cids/bin/activate
-  OMP_NUM_THREADS=1 python -u scripts/s24a_mama_test.py --step freeze --plan docs/prereg/external_evaluation_plan.md
+  OMP_NUM_THREADS=1 python -u scripts/s24a_mama_test.py --step freeze
   source ~/venvs/nni/bin/activate
   CUDA_VISIBLE_DEVICES=0 python -u scripts/s24a_mama_test.py --step nni
   source ~/venvs/cids/bin/activate
@@ -60,17 +36,10 @@ CHOOSE_CUT = 0.5
 TSAI_LEE_SHARE = 159 / 306          # Tsai & Lee (BSPC 2026) referred 159 of the same 306 test patients
 NONE = "none"
 STAGES = ["T0", "T1", "T2", "T3"]
-PLAN = dict(
-    version="external evaluation plan v4, 29 Dec 2026, Section 4b (MAMA-MIA test, secondary, disclosed)",
-    automatic="Finder -> Relational Jury (relational_jury.pt)",
-    assisted="Finder -> Independent Jury (b0_rad.pkl) -> Self-Check D (indep_self_check.pkl) top 10% -> Choose "
-             "(best of A/B/C if Dice >= 0.5, else none) -> Click (5 mm Finder blob, else nnInteractive v1.0 post1)",
-    E1="mean Dice Relational Jury - raw SegResNet; paired bootstrap 5000, seed 0; PASS if CI lower > 0",
-    E2="Dice<0.1 count after Choose/Click (10%) - no help; paired bootstrap 5000; PASS if CI upper < 0",
-    holm="over E1, E2", budgets=BUDGETS, bootstrap=5000, seed=0,
-    disclosure="Methods and rules were developed on training out-of-fold and validation data and frozen; the test "
-               "split was used only for frozen confirmatory runs, although earlier, discarded pipeline versions had "
-               "been scored on it.")
+PLAN = dict(budgets=BUDGETS, bootstrap=5000, seed=0,
+            disclosure="Methods and rules were developed on training out-of-fold and validation data and frozen; "
+                       "the test split was used only for frozen confirmatory runs, although earlier, discarded "
+                       "pipeline versions had been scored on it.")
 
 
 def md5(p):

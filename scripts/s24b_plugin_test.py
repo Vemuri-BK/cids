@@ -1,24 +1,10 @@
-"""S24B: the frozen plug-in on three other segmenters, MAMA-MIA test split (306), run ONCE (plan v4, Section 4b).
-
-Plan v4, fixed before this run: the SAME frozen juries and Self-Checks as S24A, unchanged (no refit, no threshold
-change), on the test predictions of
-  nnunet1000  nnU-Net 3d_fullres, 1000 epochs, fold 0 (trained on the 1,080 training patients; validation model)
-  resenc1000  nnU-Net ResEnc-M, 1000 epochs, fold 0 (same)
-  swin3       SwinUNETR, 3-fold ensemble of the out-of-fold models (as on validation, S20B)
-Reported (no pass / fail): raw mask, keep-all, largest component, rel20, + Independent Jury, + Relational Jury; mean Dice
-with paired bootstrap CI vs raw, Dice < 0.1 / < 0.5, HD95, NSD@2mm; Self-Check on each segmenter (complete failures
-caught at 10%, AUROC); per hospital. SegResNet rows are copied from S24A for one table.
-Disclosure: the MAMA-MIA test split was scored in Nov 2026 with earlier, discarded versions; Yunnan / AMBL untouched.
+"""S24B: the frozen plug-in on nnU-Net, ResEnc-M and SwinUNETR, MAMA-MIA test split; runs once (done.json).
 
 Steps
-  GPU (outside this script; commands in --step help):
-    nnU-Net / ResEnc-M: nnUNetv2_predict ... --save_probabilities  -> <pred>/<cid>.npz + <cid>.nii.gz
-    SwinUNETR: s1_train_segresnet.py --eval_only --eval_split test --save_prob for each fold model
-  CPU, cids env:
-    --step swin_ensemble                         average the 3 fold maps -> <out>/swin_ensemble/<cid>.npz
-    --step candidates --name nnunet1000 --pred_dir <dir>   (same for resenc1000; --name swin3 uses the ensemble)
-                                                 candidates + 24 clues, same code as every other segmenter
-    --step test                                  ONCE (done.json); md5 of every frozen model = the S24A manifest
+  --step help                     GPU prediction commands
+  --step swin_ensemble            average the 3 SwinUNETR fold maps
+  --step candidates --name <n>    candidates + clues (nnunet1000 / resenc1000 need --pred_dir; swin3 uses the ensemble)
+  --step test                     cids env, CPU
 """
 from __future__ import annotations
 
